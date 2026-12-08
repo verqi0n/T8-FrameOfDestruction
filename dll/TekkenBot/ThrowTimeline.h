@@ -43,6 +43,8 @@ class ThrowTimelineTracker {
 public:
     void reset() { active = {}; buffers = {}; previous.reset(); }
 
+    std::array<ThrowTimeline, 2> views() const { return { active[0].view, active[1].view }; }
+
     std::array<std::optional<ThrowTimeline>, 2> update(const std::shared_ptr<GameSnapshot>& frame) {
         std::array<std::optional<ThrowTimeline>, 2> changed;
         if (previous && frame->frame_count == previous->frame_count) return changed;

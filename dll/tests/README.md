@@ -220,6 +220,59 @@ setting independently of whether capture has opened. Hotkey and both microphone
 checkboxes now show a green enabled / red crossed-out muted microphone notice
 instead of the generic successful-settings-save notice.
 
+## Contact timing and rollback checks
+
+No capture and no game are needed. From `dll/` in an x64 Visual Studio
+developer prompt (keep assertions enabled):
+
+```bat
+cl /nologo /std:c++20 /EHsc /MD /I. tests\contact_timing.cpp TekkenBot\MoveInfoEnums.cpp /Fo%TEMP%\ /Fe%TEMP%\t8_contact_timing.exe /link /OPT:REF
+%TEMP%\t8_contact_timing.exe
+```
+
+A small model of the simulation scripts exchanges and feeds the production
+snapshots and GameLog, in both player orientations. Its timeline follows
+`address_checks_3_03_02.md`: the outcome is registered on the contact frame,
+the reaction starts on the next one, and the game latches its own advantage
+once nothing can interrupt either move. It is a model, not a capture: it checks
+the log's logic, not memory offsets or character-specific behaviour. Pass
+`print` to list every label event instead of checking them.
+
+What it covers:
+
+- A label is made one frame after the first active frame. Contact on that
+  frame keeps the documented values (Jin's jab: +1 on block, +8 on hit, -16 on
+  whiff).
+- Contact on the second active frame is registered on the label frame itself;
+  the entry waits one frame for the reaction instead of measuring the
+  receiver's previous animation.
+- Contact on a later active frame arrives after a whiff label was shown. That
+  label is removed and the contact label is made one frame after the contact,
+  with its ring. Every frame of delay is one more frame for the attacker.
+  Throws are handled the same way.
+- A throw that misses is measured like any other whiff, not against whatever
+  animation the opponent happens to be in.
+- An attack hit out of its last startup frame never became active: no label.
+- Every hit on an airborne opponent is `JGL` (hidden text), whatever outcome
+  value the combo hit reports.
+- Stance entries: Jin's f+4~f (-1) on first use, with a late publication, and
+  when repeated.
+- Rollback: the log is shown a mispredicted timeline and then the re-simulated
+  frames. A predicted hit that was blocked (and the reverse), a predicted whiff
+  that connected, an attack that never happened and an attack that started
+  earlier than predicted all end with the corrected label only; a label both
+  timelines agree on is kept, not created again.
+- `GameReader::order_ring`: after a rollback the ring holds two versions of
+  the same frames; the later one is used.
+
+`GameLog::update` reads the newest eleven frames whenever the frame counter
+advances (only the 32 counters are read otherwise) and passes them to
+`track_recent`. Frames that no longer match what was logged, because the game
+re-simulated them or because a slot was read while it was being written, send
+the log back to the checkpoint taken before the first changed frame; the
+corrected frames are then replayed. The newest slot is skipped until both
+players have been written to it.
+
 ## Replay checks
 
 Run from `dll/` in an x64 Visual Studio developer prompt:
@@ -275,8 +328,17 @@ Verified values (block / hit):
   Text is updated by a stable ID, preserving its position/fade and avoiding a
   duplicate floating label or changes to the other player's label.
 
-Action frames are learned from changes at +0x5e4, including changes on entry
-to a new animation. Live GameLog loads `actionable_frames.json` beside
+Action frames are learned from `actionable_frame` (+0x5e8). The game resets it
+to -1 when a move starts and publishes it while the move runs, so a positive
+value below the recovery always belongs to the running move: it takes
+precedence over the learned table, which only covers the frames before the
+publication. A label made inside a stance entry before its publication is
+measured again when the publication arrives. An entry is dropped when its move
+runs from its first frame past the learned one without any publication.
+The game build (PE timestamp) the frames were learned on is kept in
+`actionable_frames.json.build`; frames from another build are discarded,
+because move IDs shift between game versions. Live GameLog loads
+`actionable_frames.json` beside
 `memory_address.ini` on its first update and saves changed values through a
 temporary file and atomic replacement. The JSON format matches Python:
 `{"6:1889": 26, "17:1719": 26}`. Missing/malformed files are ignored; a save
@@ -386,7 +448,9 @@ animation, thickness and fade in-game without a strike.
 3D contact/attack point and reproject it using the current camera each frame,
 including when the simulation frame is unchanged. Upward flight is applied to
 the world's Y axis before projection; Fly Speed uses game units per frame
-in this mode (pixels per frame otherwise). Ring expansion and fade continue.
+in this mode (pixels per frame otherwise). Fly Speed and Fade Speed are amounts
+per frame at 60 FPS and are scaled by the real frame time, so labels last as
+long at any frame rate. Ring expansion and fade continue.
 This overrides Start Position while
 enabled. Toggle off for the previous start-position and flight behavior.
 
@@ -404,7 +468,8 @@ cl /nologo /std:c++20 /EHsc /MD /I. tests\world_lock.cpp overlay.cpp imgui\imgui
 
 Checks camera motion, copied world origins, resize, late FA revisions,
 missing-camera/behind-camera hiding, expiration, TEST fallback, world-up flight
-under a rolled camera, and opt-out screen-space flight.
+under a rolled camera, opt-out screen-space flight, removal of a label by ID,
+and equal fade and flight at 60 and 180 FPS.
 
 ## Default settings / reset
 

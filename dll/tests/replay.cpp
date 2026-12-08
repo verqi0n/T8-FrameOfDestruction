@@ -27,6 +27,11 @@ namespace overlay {
         texts[id] = text;
         std::cout << current_frame << '\t' << text << '\n';
     }
+    void RemoveFlyingText(uint64_t id) {
+        assert(texts.count(id) == 1);
+        texts.erase(id);
+        std::cout << current_frame << "\tremoved\n";
+    }
 }
 
 static void test_persistence(const std::shared_ptr<PlayerSnapshot>& template_player) {
@@ -51,6 +56,38 @@ static void test_persistence(const std::shared_ptr<PlayerSnapshot>& template_pla
     player->actionable_frame = 25;
     writer.track_action_frame(true, player);
     assert(ActionFrameStore::load(path).at({17, 1719}) == 25);
+    // A published value belongs to the running move and wins over the table.
+    player->actionable_frame = 24;
+    assert(reader.get_action_frame(player) == 24);
+    // A run from the first frame past the learned one without a publication
+    // drops the entry; a run that was joined halfway proves nothing.
+    player->actionable_frame = -1;
+    for (int timer = 20; timer <= 30; ++timer) {
+        player->raw_move_timer = timer;
+        writer.track_action_frame(true, player);
+    }
+    assert(ActionFrameStore::load(path).at({17, 1719}) == 25);
+    for (int timer = 1; timer <= 25; ++timer) {
+        player->raw_move_timer = timer;
+        writer.track_action_frame(true, player);
+    }
+    assert(ActionFrameStore::load(path).count({17, 1719}) == 1);
+    player->raw_move_timer = 26;
+    writer.track_action_frame(true, player);
+    assert(ActionFrameStore::load(path).count({17, 1719}) == 0);
+    // Frames learned on another game build are discarded: move IDs shift.
+    { std::ofstream output(path); output << "{\"17:1719\": 25}\n"; }
+    GameLog adopted, same_build, other_build;
+    adopted.set_action_frame_file(path, 0x6af749a0);
+    assert(adopted.get_action_frame(player) == 25);
+    assert(ActionFrameStore::load_build(path) == 0x6af749a0u);
+    same_build.set_action_frame_file(path, 0x6af749a0);
+    assert(same_build.get_action_frame(player) == 25);
+    other_build.set_action_frame_file(path, 0x6b000000);
+    assert(!other_build.get_action_frame(player));
+    assert(ActionFrameStore::load(path).empty());
+    assert(ActionFrameStore::load_build(path) == 0x6b000000u);
+    assert(DeleteFileA(ActionFrameStore::build_path(path).c_str()));
     // Same format as Python json.dump; reject a truncated file as a whole.
     { std::ofstream output(path); output << "{\"6:1889\": 26, \"17:1719\": 25}\n"; }
     assert(ActionFrameStore::load(path).size() == 2);

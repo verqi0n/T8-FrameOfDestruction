@@ -1,6 +1,8 @@
 #pragma once
 
 #include <vector>
+#include <bit>
+#include <deque>
 #include <map>
 #include <string>
 #include <memory>
@@ -11,17 +13,20 @@
 #include "MoveInfoEnums.h"
 #include "../namespaces.h"
 
-class GameLog {
-private:
-    void* obj;  // Equivalent to Python's typing.Any
-    std::vector<std::shared_ptr<GameSnapshot>> state_log;
+// Everything the log derives from the frames it has processed. It is one
+// copyable block so that a checkpoint can be taken before every frame and
+// restored when the game rewrites its recent history.
+struct GameLogState {
+    using MoveKey = std::pair<int, int>;
     std::map<bool, int> pending;
     std::map<bool, std::shared_ptr<PlayerSnapshot>> pending_source;
-    using MoveKey = std::pair<int, int>;
-    std::map<MoveKey, int> action_frames;
-    std::string action_frame_file;
-    bool action_frame_file_initialized = false;
-    std::map<bool, std::pair<MoveKey, int>> last_action_field;
+    struct ActionRun {
+        MoveKey key;
+        int timer = 0;
+        bool complete = false;   // followed from the first frame of the move
+        bool published = false;  // the game published an actionable frame during it
+    };
+    std::map<bool, ActionRun> action_runs;
     struct PendingHeat {
         std::shared_ptr<GameSnapshot> started;
         Entry entry;
@@ -45,19 +50,74 @@ private:
     };
     std::map<bool, RecentPublication> recent_publications;
     std::map<bool, std::pair<int, int>> finished_attacks;
+    // A contact registered after the attack's label frame; the entry is built
+    // on the frame after `frame`, once the reaction has started.
+    struct LateContact {
+        int frame;
+        std::shared_ptr<PlayerSnapshot> source;
+    };
+    std::map<bool, LateContact> late_contact;
+    // A displayed whiff label whose attack can still connect.
+    struct WhiffWatch {
+        std::shared_ptr<GameSnapshot> snapshot;
+        uint64_t text_id;
+    };
+    std::map<bool, WhiffWatch> whiff_watch;
     ThrowTimelineTracker throw_timeline;
+};
+
+class GameLog : private GameLogState {
+private:
+    void* obj;  // Equivalent to Python's typing.Any
+    std::vector<std::shared_ptr<GameSnapshot>> state_log;
+    std::map<MoveKey, int> action_frames;
+    std::string action_frame_file;
+    bool action_frame_file_initialized = false;
+
+    // Rollback netcode re-simulates the newest frames whenever a remote input
+    // was mispredicted, and a slot can be read while the game is writing it.
+    // The newest frames are therefore re-read with every new one; when they
+    // no longer match what was logged, the log returns to the checkpoint taken
+    // before the first changed frame and replays the corrected ones.
+    static constexpr int HistoryDepth = 10;
+    static constexpr size_t CheckpointCount = HistoryDepth + 2;
+    std::deque<std::pair<int, GameLogState>> checkpoints;
+    struct Label {
+        int frame;
+        bool is_p1;
+        uint64_t text_id;
+        std::string text;
+        std::string ring;
+    };
+    std::vector<Label> labels;      // created within the checkpoint window
+    std::vector<Label> retracted;   // created by frames that are being replayed
+    struct Revision {
+        int frame;
+        uint64_t text_id;
+        std::string before;
+    };
+    std::vector<Revision> revisions;
 
 public:
     GameLog() : obj(nullptr) {}
 
-    void set_action_frame_file(const std::string& path) {
+    // `build` identifies the game executable. Move IDs shift between game
+    // versions, so frames learned on another build are discarded.
+    void set_action_frame_file(const std::string& path, uint32_t build = 0) {
         action_frame_file = path;
         action_frame_file_initialized = true;
-        if (!path.empty()) {
+        if (path.empty()) return;
+        const auto learned_on = ActionFrameStore::load_build(path);
+        if (build && learned_on && *learned_on != build) {
+            console::AddLog("Learned actionable frames belong to another game build; learning them again.");
+            ActionFrameStore::save(path, {});
+        }
+        else {
             for (const auto& [key, frame] : ActionFrameStore::load(path)) {
                 action_frames.try_emplace(key, frame);
             }
         }
+        if (build && learned_on != build) ActionFrameStore::save_build(path, build);
     }
 
     std::shared_ptr<PlayerSnapshot> get(bool is_p1, int frames_ago = 0) {
@@ -70,28 +130,45 @@ public:
 
     void update(std::shared_ptr<GameReader> game_reader) {
         if (!action_frame_file_initialized) {
-            set_action_frame_file(game_reader->get_action_frame_path());
+            set_action_frame_file(game_reader->get_action_frame_path(), game_reader->get_build_id());
         }
-        //auto overlay = TekkenBot420::getInstance()->overlay;
-        //overlay->update_location(game_reader);
-        auto game_snapshot = game_reader->get_updated_state(0);
+        // Nothing is read again until the simulation has produced a new frame,
+        // however often the game presents.
+        const auto known = state_log.empty() ? std::nullopt
+            : std::optional<int>(state_log.back()->frame_count);
+        auto recent = game_reader->get_recent_states(HistoryDepth + 1, known);
+        std::reverse(recent.begin(), recent.end());
+        track_recent(recent);
+    }
 
-        if (game_snapshot != nullptr) {
-            if (state_log.empty() || game_snapshot->frame_count != state_log.back()->frame_count) {
-                if (!state_log.empty()) {
-                    int frames_lost = game_snapshot->frame_count - state_log.back()->frame_count - 1;
-                    int missed_states = std::min(7, frames_lost);
-
-                    for (int i = 0; i < missed_states; i++) {
-                        auto dropped_state = game_reader->get_updated_state(missed_states - i);
-                        if (dropped_state != nullptr) {
-                            track_gamedata(dropped_state);
-                        }
-                    }
-                }
-                track_gamedata(game_snapshot);
+    // `recent` holds the current version of the newest frames, oldest first.
+    // Frames the log has not seen are processed; frames it has seen are
+    // compared with what was logged and replayed from the first one that changed.
+    void track_recent(const std::vector<std::shared_ptr<GameSnapshot>>& recent) {
+        if (recent.empty()) return;
+        const auto& newest = recent.back();
+        if (!state_log.empty() && newest->frame_count < state_log.back()->frame_count) {
+            track_gamedata(newest);  // the frame counter restarted
+            return;
+        }
+        if (!state_log.empty() && newest->frame_count == state_log.back()->frame_count) return;
+        for (const auto& state : recent) {
+            const auto logged = find_logged(state->frame_count);
+            if (!logged || same_state(*logged, *state)) continue;
+            if (rewind(state->frame_count)) {
+                console::AddLog(std::format("frame {} was re-simulated; replaying {} frames",
+                    state->frame_count, newest->frame_count - state->frame_count));
+            }
+            break;
+        }
+        for (const auto& state : recent) {
+            if (state_log.empty() || state->frame_count > state_log.back()->frame_count) {
+                track_gamedata(state);
             }
         }
+        // Labels of the replaced frames that the corrected ones did not produce again.
+        for (const auto& label : retracted) overlay::RemoveFlyingText(label.text_id);
+        retracted.clear();
     }
 
     void track_gamedata(std::shared_ptr<GameSnapshot> game_snapshot) {
@@ -102,18 +179,18 @@ public:
 
         if (!state_log.empty() && game_snapshot->frame_count < state_log.back()->frame_count) {
             state_log.clear();
-            pending.clear();
-            pending_source.clear();
-            pending_heat.clear();
-            pending_break.clear();
-            pending_projectile.clear();
-            recent_entries.clear();
-            recent_publications.clear();
-            finished_attacks.clear();
-            last_action_field.clear();
-            throw_timeline.reset();
+            static_cast<GameLogState&>(*this) = {};
+            checkpoints.clear();
+            labels.clear();
+            revisions.clear();
             overlay::ClearThrowTimelines();
         }
+        const int frame = game_snapshot->frame_count;
+        checkpoints.emplace_back(frame, static_cast<const GameLogState&>(*this));
+        if (checkpoints.size() > CheckpointCount) checkpoints.pop_front();
+        const int oldest = checkpoints.front().first;
+        std::erase_if(labels, [&](const Label& label) { return label.frame < oldest; });
+        std::erase_if(revisions, [&](const Revision& revision) { return revision.frame < oldest; });
         state_log.push_back(game_snapshot);
         const auto timelines = throw_timeline.update(game_snapshot);
         for (int side = 0; side < 2; ++side) {
@@ -142,6 +219,160 @@ public:
         read_player_state(false);
     }
 
+    std::shared_ptr<GameSnapshot> find_logged(int frame_count) const {
+        for (auto it = state_log.rbegin(); it != state_log.rend(); ++it) {
+            if ((*it)->frame_count == frame_count) return *it;
+            if ((*it)->frame_count < frame_count) break;
+        }
+        return nullptr;
+    }
+
+    static bool same_player(const PlayerSnapshot& a, const PlayerSnapshot& b) {
+        return a.move_id == b.move_id && a.simple_state == b.simple_state &&
+            a.attack_type == b.attack_type && a.startup == b.startup &&
+            a.complex_state == b.complex_state && a.damage_taken == b.damage_taken &&
+            a.raw_move_timer == b.raw_move_timer && a.recovery == b.recovery &&
+            a.actionable_frame == b.actionable_frame &&
+            a.published_frame_advantage == b.published_frame_advantage &&
+            a.char_id == b.char_id && a.throw_tech == b.throw_tech &&
+            a.input_button == b.input_button && a.stun_state == b.stun_state &&
+            a.hit_outcome == b.hit_outcome && a.contact_position == b.contact_position &&
+            a.attack_hitbox_position == b.attack_hitbox_position &&
+            a.raw_throw_tag == b.raw_throw_tag && a.raw_throw_input == b.raw_throw_input &&
+            a.throw_accepted == b.throw_accepted && a.throw_counter == b.throw_counter &&
+            // Compared as stored: a NaN must not look like a change on every frame.
+            std::bit_cast<uint32_t>(a.throw_animation) == std::bit_cast<uint32_t>(b.throw_animation) &&
+            a.ground_buffer == b.ground_buffer;
+    }
+
+    static bool same_state(const GameSnapshot& a, const GameSnapshot& b) {
+        return same_player(*a.p1, *b.p1) && same_player(*a.p2, *b.p2);
+    }
+
+    // Returns the log to how it was before `frame_count` was processed.
+    // Labels made since then stay on screen until the replay has finished,
+    // so a label the corrected frames produce again does not restart.
+    bool rewind(int frame_count) {
+        auto checkpoint = std::find_if(checkpoints.begin(), checkpoints.end(),
+            [&](const auto& saved) { return saved.first == frame_count; });
+        if (checkpoint == checkpoints.end()) return false;
+        static_cast<GameLogState&>(*this) = std::move(checkpoint->second);
+        checkpoints.erase(checkpoint, checkpoints.end());
+        while (!state_log.empty() && state_log.back()->frame_count >= frame_count) state_log.pop_back();
+        while (!revisions.empty() && revisions.back().frame >= frame_count) {
+            overlay::UpdateFlyingText(revisions.back().text_id, revisions.back().before);
+            for (auto& label : labels) {
+                if (label.text_id == revisions.back().text_id) label.text = revisions.back().before;
+            }
+            revisions.pop_back();
+        }
+        const auto discarded = std::stable_partition(labels.begin(), labels.end(),
+            [&](const Label& label) { return label.frame < frame_count; });
+        retracted.insert(retracted.end(), discarded, labels.end());
+        labels.erase(discarded, labels.end());
+        const auto timelines = throw_timeline.views();
+        for (int side = 0; side < 2; ++side) overlay::UpdateThrowTimeline(side, timelines[side]);
+        return true;
+    }
+
+    uint64_t show_label(bool is_p1, const Entry& entry) {
+        const int frame = state_log.back()->frame_count;
+        const std::string ring = entry.contact ? entry.hit_type : "";
+        for (auto it = retracted.begin(); it != retracted.end(); ++it) {
+            if (it->is_p1 != is_p1 || it->ring != ring || std::abs(it->frame - frame) > 2) continue;
+            const auto text_id = it->text_id;
+            if (it->text != entry.fa) overlay::UpdateFlyingText(text_id, entry.fa);
+            retracted.erase(it);
+            labels.push_back({ frame, is_p1, text_id, entry.fa, ring });
+            return text_id;
+        }
+        const auto& camera = state_log.back()->camera;
+        const auto anchor = entry.flying_origin && camera
+            ? camera->project(*entry.flying_origin) : std::nullopt;
+        const auto text_id = overlay::AddFlyingText(entry.fa, anchor, ring, entry.flying_origin);
+        labels.push_back({ frame, is_p1, text_id, entry.fa, ring });
+        return text_id;
+    }
+
+    void revise_label(uint64_t text_id, const std::string& text) {
+        for (auto& label : labels) {
+            if (label.text_id != text_id) continue;
+            revisions.push_back({ state_log.back()->frame_count, text_id, label.text });
+            label.text = text;
+        }
+        overlay::UpdateFlyingText(text_id, text);
+    }
+
+    void remove_label(bool is_p1, uint64_t text_id) {
+        std::erase_if(labels, [&](const Label& label) { return label.text_id == text_id; });
+        overlay::RemoveFlyingText(text_id);
+        auto recent = recent_entries.find(is_p1);
+        if (recent != recent_entries.end() && recent->second.text_id == text_id) recent_entries.erase(recent);
+        auto publication = recent_publications.find(is_p1);
+        if (publication != recent_publications.end() && publication->second.displayed.text_id == text_id) {
+            recent_publications.erase(publication);
+        }
+    }
+
+    // Contact the receiver registered on this frame. The outcome keeps its
+    // value while a string or a combo continues, so damage and the cached
+    // contact point also mark a new one.
+    static bool is_fresh_contact(const std::shared_ptr<PlayerSnapshot>& now,
+        const std::shared_ptr<PlayerSnapshot>& before) {
+        if (!now || !before || now->char_id != before->char_id ||
+            now->hit_outcome == MoveInfoEnums::HitOutcome::NONE) return false;
+        return before->hit_outcome == MoveInfoEnums::HitOutcome::NONE ||
+            now->damage_taken > before->damage_taken ||
+            (now->contact_position && before->contact_position &&
+             now->contact_position != before->contact_position);
+    }
+
+    static bool is_grabbed(const std::shared_ptr<PlayerSnapshot>& player) {
+        return player && (player->throw_tech == MoveInfoEnums::ThrowTechs::TE1 ||
+            player->throw_tech == MoveInfoEnums::ThrowTechs::TE2 ||
+            player->throw_tech == MoveInfoEnums::ThrowTechs::TE1_2);
+    }
+
+    // The thrown fighter carries a break tag, or at least entered a new,
+    // non-attacking animation within the last frames (untagged throws).
+    bool is_throw_connected(bool is_p1, const std::shared_ptr<PlayerSnapshot>& receiver) {
+        if (is_grabbed(receiver)) return true;
+        if (receiver->startup != 0 || receiver->raw_move_timer < 1 || receiver->raw_move_timer > 3) return false;
+        auto before = get(!is_p1, receiver->raw_move_timer);
+        return before && before->char_id == receiver->char_id && before->move_id != receiver->move_id;
+    }
+
+    // A label made at the start of the active frames assumes a whiff when
+    // nothing has connected yet, but the attack can still connect on a later
+    // active frame. The label is replaced then, one frame after the contact,
+    // which is when the label of a first-frame contact is made too.
+    void watch_whiff(bool is_p1) {
+        auto watch = whiff_watch.find(is_p1);
+        if (watch == whiff_watch.end()) return;
+        const auto& snapshot = watch->second.snapshot;
+        const auto source = is_p1 ? snapshot->p1 : snapshot->p2;
+        const auto attacker = get(is_p1);
+        const auto previous = get(is_p1, 1);
+        const auto receiver = get(!is_p1);
+        const auto target = get(!is_p1, 1);
+        const auto same_attack = [&](const std::shared_ptr<PlayerSnapshot>& player) {
+            return player && player->char_id == source->char_id && player->move_id == source->move_id &&
+                player->startup == source->startup && player->raw_move_timer >= source->raw_move_timer;
+        };
+        const bool was_attacking = same_attack(previous);
+        const bool attacking = was_attacking && same_attack(attacker) &&
+            attacker->raw_move_timer > previous->raw_move_timer;
+        const bool struck = attacking && is_fresh_contact(receiver, target);
+        const bool grabbed = was_attacking && source->attack_type == MoveInfoEnums::AttackType::THROW &&
+            target && target->char_id == receiver->char_id && is_grabbed(receiver) && !is_grabbed(target);
+        const int age = state_log.back()->frame_count - snapshot->frame_count;
+        if (struck || grabbed) {
+            remove_label(is_p1, watch->second.text_id);
+            late_contact[is_p1] = { state_log.back()->frame_count, attacking ? attacker : previous };
+        }
+        if (struck || grabbed || !attacking || age < 0 || age > 60) whiff_watch.erase(is_p1);
+    }
+
     void refresh_late_stance(bool is_p1) {
         auto recent = recent_entries.find(is_p1);
         if (recent == recent_entries.end()) return;
@@ -157,17 +388,29 @@ public:
             recent_entries.erase(recent);
             return;
         }
-        if (attacker->move_id == source->move_id || !get_action_frame(attacker)) return;
-        auto transition = find_stance_attack(is_p1, attacker, 0);
-        if (!transition || transition->first->move_id != source->move_id) return;
         auto& entry = recent->second.entry;
+        if (attacker->move_id == source->move_id) {
+            // The label was made inside the stance entry, before the game
+            // published when it becomes actionable. Both sides keep counting
+            // down together after a contact, so it can be measured again now.
+            auto before = get(is_p1, 1);
+            if (attacker->startup != 0 || !has_live_action_frame(attacker) ||
+                !before || before->move_id != attacker->move_id || has_live_action_frame(before) ||
+                receiver->hit_outcome == MoveInfoEnums::HitOutcome::NONE ||
+                get_fa(is_p1, attacker, receiver) == entry.fa) return;
+        }
+        else {
+            if (!get_action_frame(attacker)) return;
+            auto transition = find_stance_attack(is_p1, attacker, 0);
+            if (!transition || transition->first->move_id != source->move_id) return;
+        }
         entry.fa = get_fa(is_p1, attacker, receiver);
         auto publication = recent_publications.find(is_p1);
         if (publication != recent_publications.end() &&
             publication->second.displayed.text_id == recent->second.text_id) {
             publication->second.displayed.entry.fa = entry.fa;
         }
-        overlay::UpdateFlyingText(recent->second.text_id, entry.fa);
+        revise_label(recent->second.text_id, entry.fa);
         console::AddLog(std::format("{} move_id:{} late stance fa:{}",
             is_p1 ? "p1:" : "p2:", entry.move_id, entry.fa));
         recent_entries.erase(recent);
@@ -242,7 +485,7 @@ public:
             pending_projectile.erase(projectile);
         }
         if (displayed.entry.fa != value) {
-            overlay::UpdateFlyingText(displayed.text_id, value);
+            revise_label(displayed.text_id, value);
             console::AddLog(std::format("{} move_id:{} published fa:{}",
                 is_p1 ? "p1:" : "p2:", displayed.entry.move_id, value));
             auto stance = recent_entries.find(is_p1);
@@ -271,8 +514,16 @@ public:
         }
         refresh_published_advantage(is_p1);
         refresh_late_stance(is_p1);
+        watch_whiff(is_p1);
+        std::shared_ptr<PlayerSnapshot> late_source;
+        auto late = late_contact.find(is_p1);
+        if (late != late_contact.end() && late->second.frame != state_log.back()->frame_count) {
+            late_source = late->second.source;
+            late_contact.erase(late);
+        }
         Entry entry;
         bool resolved_heat = false;
+        bool attack_entry = false;
 
         int pending_count = 0;
         auto pending_it = pending.find(is_p1);
@@ -385,17 +636,29 @@ public:
                 return;
             }
         }
-        else if (is_starting_attack(is_p1)) {
+        else if (late_source || is_starting_attack(is_p1)) {
             auto source = get(is_p1, 1);
-            if (source && source->attack_type == MoveInfoEnums::AttackType::SMID) {
+            if (!late_source && source && source->attack_type == MoveInfoEnums::AttackType::SMID) {
                 pending_projectile[is_p1] = { state_log.back(), source };
                 return;
             }
             auto receiver = get(!is_p1, 0);
+            auto receiver_before = get(!is_p1, 1);
+            if (!late_source && is_fresh_contact(receiver, receiver_before) &&
+                receiver->move_id == receiver_before->move_id &&
+                receiver->raw_move_timer > receiver_before->raw_move_timer) {
+                // The attack connected on its second active frame, which is
+                // this one. The reaction, and the recovery it carries, only
+                // starts on the next frame; measuring now would use whatever
+                // the receiver was doing before.
+                late_contact[is_p1] = { state_log.back()->frame_count, get(is_p1) };
+                return;
+            }
             if (is_block_transition(receiver)) {
                 // the first blocked frame can still be a walk/guard state;
                 // wait for the actual block reaction so fa is measured on it
                 pending[is_p1] = 2;
+                if (late_source) pending_source[is_p1] = late_source;
                 return;
             }
             if (receiver != nullptr &&
@@ -408,10 +671,12 @@ public:
                     // give the attacker one frame to enter its recovery
                     // animation (some moves switch to it a frame after the block)
                     pending[is_p1] = 1;
+                    if (late_source) pending_source[is_p1] = late_source;
                     return;
                 }
             }
-            entry = build(is_p1);
+            entry = build(is_p1, late_source);
+            attack_entry = true;
         }
         else {
             auto throw_break_string = get_throw_break(is_p1);
@@ -451,14 +716,15 @@ public:
                 entry.complex_state,
                 entry.fa
             ));
-            const auto& camera = state_log.back()->camera;
-            const auto anchor = entry.flying_origin && camera
-                ? camera->project(*entry.flying_origin) : std::nullopt;
-            auto text_id = overlay::AddFlyingText(entry.fa, anchor, entry.contact ? entry.hit_type : "",
-                entry.flying_origin);
+            auto text_id = show_label(is_p1, entry);
             recent_entries[is_p1] = { state_log.back(), entry, text_id };
             finished_attacks.erase(is_p1);
             recent_publications[is_p1] = { recent_entries[is_p1], get(is_p1) };
+            whiff_watch.erase(is_p1);
+            if (attack_entry && !late_source && !entry.contact && !is_grabbed(receiver) &&
+                current->startup > 0 && current->raw_move_timer >= current->startup) {
+                whiff_watch[is_p1] = { state_log.back(), text_id };
+            }
         }
 
         try {
@@ -603,13 +869,16 @@ public:
         bool use_raw_receiver = true) {
         if (attacker->attack_type == MoveInfoEnums::AttackType::THROW) {
             // Connected throw animations lock both sides even with outcome NONE.
-            int advantage = receiver->frames_til_next_move - attacker->frames_til_next_move;
+            // A throw that missed leaves the receiver free, like any whiff:
+            // whatever animation they happen to be in says nothing.
+            int advantage = (is_throw_connected(is_p1, receiver) ? receiver->frames_til_next_move : 0) -
+                attacker->frames_til_next_move;
             return (advantage > 0 ? "+" : "") + std::to_string(advantage);
         }
         if (receiver->simple_state == MoveInfoEnums::SimpleMoveStates::KNOCKDOWN) {
             return "KND";
         }
-        else if (receiver->hit_outcome == MoveInfoEnums::HitOutcome::JUGGLE) {
+        else if (is_air_hit(receiver)) {
             return "JGL";
         }
         else {
@@ -638,25 +907,64 @@ public:
     }
     
 
+    // Every hit on an airborne opponent is part of a juggle: the remaining
+    // animation lengths say nothing about who can act first.
+    static bool is_air_hit(const std::shared_ptr<PlayerSnapshot>& receiver) {
+        switch (receiver->hit_outcome) {
+        case MoveInfoEnums::HitOutcome::NONE:
+        case MoveInfoEnums::HitOutcome::BLOCKED_STANDING:
+        case MoveInfoEnums::HitOutcome::BLOCKED_CROUCHING:
+            return false;
+        case MoveInfoEnums::HitOutcome::JUGGLE:
+        case MoveInfoEnums::HitOutcome::SCREW:
+        case MoveInfoEnums::HitOutcome::UNKNOWN_SCREW_5:
+        case MoveInfoEnums::HitOutcome::UNKNOWN_SCREW_7:
+            return true;
+        default:
+            return receiver->simple_state == MoveInfoEnums::SimpleMoveStates::JUGGLED;
+        }
+    }
+
+    // The game resets the field when a move starts and publishes it while the
+    // move runs, so a positive value always belongs to the running move.
+    static bool has_live_action_frame(const std::shared_ptr<PlayerSnapshot>& player) {
+        return player->actionable_frame > 0 && player->actionable_frame < player->recovery;
+    }
+
+    void save_action_frames() {
+        if (!action_frame_file.empty() && !ActionFrameStore::save(action_frame_file, action_frames)) {
+            console::AddLogError("Could not save actionable frames: " + action_frame_file);
+        }
+    }
+
     void track_action_frame(bool is_p1, const std::shared_ptr<PlayerSnapshot>& player) {
         MoveKey key{ static_cast<int>(player->char_id), player->move_id };
-        auto previous = last_action_field.find(is_p1);
-        bool published = previous != last_action_field.end() &&
-            previous->second.first.first == key.first &&
-            previous->second.second != player->actionable_frame;
-        last_action_field[is_p1] = { key, player->actionable_frame };
-        // A change on the very first stance frame is a publication too (Lars).
-        if (published && player->actionable_frame > 0 && player->actionable_frame < player->recovery) {
-            auto existing = action_frames.find(key);
-            if (existing != action_frames.end() && existing->second == player->actionable_frame) return;
+        auto& run = action_runs[is_p1];
+        if (run.key != key || player->raw_move_timer != run.timer + 1) {
+            run = { key, 0, player->raw_move_timer == 1, false };
+        }
+        run.timer = player->raw_move_timer;
+        auto learned = action_frames.find(key);
+        if (has_live_action_frame(player)) {
+            run.published = true;
+            if (learned != action_frames.end() && learned->second == player->actionable_frame) return;
             action_frames[key] = player->actionable_frame;
-            if (!action_frame_file.empty() && !ActionFrameStore::save(action_frame_file, action_frames)) {
-                console::AddLogError("Could not save actionable frames: " + action_frame_file);
-            }
+            save_action_frames();
+        }
+        else if (learned != action_frames.end() && run.complete && !run.published &&
+            run.timer > learned->second) {
+            // The move ran past the learned frame and the game never published
+            // one: the entry does not hold here (another context, or a move
+            // that took over this ID). Keeping it would shorten every recovery
+            // of this move.
+            action_frames.erase(learned);
+            save_action_frames();
         }
     }
 
     std::optional<int> get_action_frame(const std::shared_ptr<PlayerSnapshot>& player) const {
+        // The learned table only covers the frames before the publication.
+        if (has_live_action_frame(player)) return player->actionable_frame;
         auto found = action_frames.find({ static_cast<int>(player->char_id), player->move_id });
         if (found != action_frames.end() && found->second > 0 && found->second < player->recovery) {
             return found->second;
@@ -705,7 +1013,14 @@ public:
             if (diff >= 0 && diff <= dropped_frames) {
                 auto previous_player = get(is_p1, before + 1);
                 if (previous_player != nullptr && previous_player->move_timer < player->move_timer) {
-                    return true;
+                    // Hit out of its last startup frame, the attack never
+                    // became active and has nothing to report.
+                    auto next_player = get(is_p1, before - 1);
+                    const bool interrupted = next_player->move_id != player->move_id &&
+                        next_player->startup == 0 &&
+                        next_player->hit_outcome != MoveInfoEnums::HitOutcome::NONE &&
+                        (is_fresh_contact(next_player, player) || is_fresh_contact(player, previous_player));
+                    return !interrupted;
                 }
             }
         }

@@ -16,6 +16,9 @@ namespace overlay {
     uint64_t AddFlyingText(const std::string&, const std::optional<ScreenAnchor>&, const std::string&,
         const std::optional<WorldPoint>&) { return ++count; }
     void UpdateFlyingText(uint64_t, const std::string&) {}
+    void RemoveFlyingText(uint64_t) {}
+    void UpdateThrowTimeline(int, const ThrowTimeline&) {}
+    void ClearThrowTimelines() {}
 }
 
 static std::shared_ptr<PlayerSnapshot> player() {

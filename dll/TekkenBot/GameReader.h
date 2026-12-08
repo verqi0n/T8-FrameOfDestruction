@@ -8,6 +8,7 @@
 #include <format>
 #include <iomanip>
 #include <cstring>
+#include <deque>
 #include "../helper.h"
 
 class ReadProcessMemoryException : public std::runtime_error {
@@ -40,8 +41,14 @@ private:
         MoveInfoEnums::CharacterCodes character{};
         std::vector<ThrowBreakRule> rules;
     };
-    ThrowCache throw_cache[2];
+    // The newest frames are read again with every new one, so each side keeps
+    // the rules of its last few moves rather than only the current one.
+    std::deque<ThrowCache> throw_cache[2];
     int throw_frame = -1;
+    bool skew_check = true;
+    int skew_failures = 0;
+    int unsettled_frame = -1;
+    int unsettled_polls = 0;
     std::map<std::string, std::map<std::string, std::vector<uintptr_t>>> c;
 
 public:
@@ -88,24 +95,55 @@ public:
         return result;
     }
 
+    static constexpr int RingSize = 32;
+
+    struct RingSlot {
+        int frame_count = 0;
+        uintptr_t address = 0;
+        int age = 0;  // slots written since this one
+    };
+
+    // PE link timestamp of the game executable; it changes with every build.
+    uint32_t get_build_id() const {
+        if (!module_address) return 0;
+        const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_address);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+        const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(module_address + dos->e_lfanew);
+        return nt->Signature == IMAGE_NT_SIGNATURE ? nt->FileHeader.TimeDateStamp : 0;
+    }
+
+    // The state `rollback_frame` frames before the newest one.
     std::shared_ptr<GameSnapshot> get_updated_state(int rollback_frame) {
         if (!is_valid()) {
             throw std::runtime_error("Not windows - cannot update state");
         }
-        //if (!pid) {
-        //    reacquire_module();
-        //}
-
-        //if (process_handle == nullptr) {
-        //    return nullptr;
-        //}
-
         if (reading_disabled) return nullptr;
         try {
-            return get_game_snapshot(rollback_frame);
+            if (rollback_frame < 0 || rollback_frame >= RingSize)
+                throw std::runtime_error("Invalid rollback frame index");
+            const auto states = read_states(rollback_frame, 1, std::nullopt);
+            return states.empty() ? nullptr : states.front();
         } catch (const std::exception& e) {
             disable_reading(e.what());
             return nullptr;
+        }
+    }
+
+    // The current version of the newest `count` frames, newest first. Empty
+    // outside a match, while the newest frame is still being written, and
+    // when `known` is still the newest frame (nothing but the counters is
+    // read in that case).
+    std::vector<std::shared_ptr<GameSnapshot>> get_recent_states(int count,
+        std::optional<int> known = std::nullopt) {
+        if (!is_valid()) {
+            throw std::runtime_error("Not windows - cannot update state");
+        }
+        if (reading_disabled) return {};
+        try {
+            return read_states(0, count, known);
+        } catch (const std::exception& e) {
+            disable_reading(e.what());
+            return {};
         }
     }
 
@@ -119,33 +157,20 @@ public:
         return stream.str();
     }
 
-    //void reacquire_module() {
-    //    module_address = c["MemoryAddressOffsets"]["expected_module_address"][0];
-    //    uintptr_t moduleBase = (uintptr_t)GetModuleHandle("Polaris-Win64-Shipping.exe");
-
-    //    //console::AddLog(std::format("reacquire_module module_address: {} {}", int_to_hex(module_address), int_to_hex(moduleBase)));
-    //    module_address = moduleBase;
-    //}
-
-    std::shared_ptr<GameSnapshot> get_game_snapshot(int rollback_frame) {
-        if (reading_disabled) return nullptr;
+    std::vector<std::shared_ptr<GameSnapshot>> read_states(int first, int count, std::optional<int> known) {
+        if (reading_disabled) return {};
         auto pointers = c["MemoryAddressOffsets"]["player_data_pointer_offset"];
-        uintptr_t player_data_base_address;
+        uintptr_t player_data_base_address = 0;
         try {
             player_data_base_address = get_8_bytes_at_end_of_pointer_trail(pointers);
         }
         catch (...) {
-            if (in_match) {
-                finish_match();
-            }
-            in_match = false;
-            return nullptr;
         }
 
         if (!player_data_base_address) {
             if (in_match) finish_match();
             in_match = false;
-            return nullptr;
+            return {};
         }
 
         if (!in_match) {
@@ -153,14 +178,51 @@ public:
             in_match = true;
         }
 
-        auto frame_data = get_frame(player_data_base_address, rollback_frame);
-        int frame_count = frame_data.first;
-        std::vector<uint8_t> player_data_frame = frame_data.second;
+        const int stride = c["MemoryAddressOffsets"]["rollback_frame_offset"][0];
+        const int p2_offset = c["MemoryAddressOffsets"]["p2_data_offset"][0];
+        const int frame_count_offset = c["GameDataAddress"]["frame_count"][0];
+        const auto slots = scan_ring(player_data_base_address, stride, frame_count_offset);
+        if (slots.empty() || (known && slots.front().frame_count == *known)) return {};
+        if (slots.front().frame_count < throw_frame) {
+            throw_cache[0].clear();
+            throw_cache[1].clear();
+            skew_check = true;
+            skew_failures = 0;
+        }
+        throw_frame = slots.front().frame_count;
+        if (!is_settled(slots, p2_offset + frame_count_offset)) return {};
 
+        bool is_player_player_one;
+        try {
+            is_player_player_one = get_8_bytes_at_end_of_pointer_trail(
+                c["NonPlayerDataAddresses"]["opponent_side"]) == 1;
+        }
+        catch (...) {
+            is_player_player_one = true;
+        }
+        if (reading_disabled) return {};
+        const auto camera = read_camera();
+
+        std::vector<std::shared_ptr<GameSnapshot>> states;
+        for (size_t i = first; i < slots.size() && states.size() < static_cast<size_t>(count); ++i) {
+            const auto player_data_frame = get_block_of_data(slots[i].address, stride);
+            // The game reused the slot while it was being read.
+            if (get_4_bytes_from_data_block(player_data_frame, frame_count_offset) != slots[i].frame_count) {
+                if (states.empty()) return {};
+                break;
+            }
+            auto snapshot = make_snapshot(slots[i].frame_count, player_data_frame, p2_offset, is_player_player_one);
+            snapshot->camera = camera;
+            states.push_back(snapshot);
+        }
+        return states;
+    }
+
+    std::shared_ptr<GameSnapshot> make_snapshot(int frame_count, const std::vector<uint8_t>& player_data_frame,
+        int p2_offset, bool is_player_player_one) {
         std::map<std::string, int> p1_dict;
         std::map<std::string, int> p2_dict;
 
-        int p2_offset = c["MemoryAddressOffsets"]["p2_data_offset"][0];
         for (const auto& player_data_entry : c["PlayerDataAddress"]) {
             const std::string& name = player_data_entry.first;
             const std::vector<uintptr_t>& values = player_data_entry.second;
@@ -173,25 +235,10 @@ public:
 
         auto p1_snapshot = std::make_shared<PlayerSnapshot>(p1_dict);
         auto p2_snapshot = std::make_shared<PlayerSnapshot>(p2_dict);
-        if (frame_count < throw_frame) {
-            throw_cache[0] = {};
-            throw_cache[1] = {};
-        }
-        throw_frame = frame_count;
         read_throw_player(player_data_frame, 0, *p1_snapshot, throw_cache[0]);
         read_throw_player(player_data_frame, p2_offset, *p2_snapshot, throw_cache[1]);
         read_spatial_player(player_data_frame, 0, *p1_snapshot);
         read_spatial_player(player_data_frame, p2_offset, *p2_snapshot);
-
-        bool is_player_player_one;
-        try {
-            is_player_player_one = get_8_bytes_at_end_of_pointer_trail(
-                c["NonPlayerDataAddresses"]["opponent_side"]) == 1;
-        }
-        catch (...) {
-            is_player_player_one = true;
-        }
-        if (reading_disabled) return nullptr;
 
         if (!is_player_player_one) {
             std::swap(p1_snapshot, p2_snapshot);
@@ -201,9 +248,7 @@ public:
             player_data_frame, c["GameDataAddress"]["facing"][0]);
         bool facing_bool = raw_facing ^ is_player_player_one;
 
-        auto snapshot = std::make_shared<GameSnapshot>(p1_snapshot, p2_snapshot, frame_count, facing_bool);
-        snapshot->camera = read_camera();
-        return snapshot;
+        return std::make_shared<GameSnapshot>(p1_snapshot, p2_snapshot, frame_count, facing_bool);
     }
 
     static std::optional<WorldPoint> decode_position(const std::vector<uint8_t>& data, size_t offset) {
@@ -214,7 +259,7 @@ public:
     }
 
     void read_throw_player(const std::vector<uint8_t>& data, size_t base,
-        PlayerSnapshot& player, ThrowCache& cache) {
+        PlayerSnapshot& player, std::deque<ThrowCache>& cache) {
         const auto section = c.find("ThrowPlayerData");
         if (section == c.end()) return;
         auto field = [&](const char* name, auto& value) {
@@ -237,16 +282,20 @@ public:
         player.ground_buffer_valid = field("ground_buffer", player.ground_buffer);
         // Ground continuations retain the idle tag. Inspect each changed move
         // pointer, including untagged moves; never scan the same list every tick.
-        if (cache.pointer != pointer || cache.character != player.char_id) {
-            cache.pointer = pointer;
-            cache.character = player.char_id;
-            cache.rules = ReadThrowRules(pointer, [](uintptr_t address, void* out, size_t size) {
-                SIZE_T bytes = 0;
-                return address && ReadProcessMemory(GetCurrentProcess(),
-                    reinterpret_cast<LPCVOID>(address), out, size, &bytes) && bytes == size;
-            });
+        auto cached = std::find_if(cache.begin(), cache.end(), [&](const ThrowCache& entry) {
+            return entry.pointer == pointer && entry.character == player.char_id;
+        });
+        if (cached == cache.end()) {
+            cache.push_front({ pointer, player.char_id,
+                ReadThrowRules(pointer, [](uintptr_t address, void* out, size_t size) {
+                    SIZE_T bytes = 0;
+                    return address && ReadProcessMemory(GetCurrentProcess(),
+                        reinterpret_cast<LPCVOID>(address), out, size, &bytes) && bytes == size;
+                }) });
+            if (cache.size() > 16) cache.pop_back();
+            cached = cache.begin();
         }
-        player.throw_rules = cache.rules;
+        player.throw_rules = cached->rules;
     }
 
     void read_spatial_player(const std::vector<uint8_t>& data, size_t player_offset, PlayerSnapshot& player) const {
@@ -292,29 +341,68 @@ public:
         return result;
     }
 
-    std::pair<int, std::vector<uint8_t>> get_frame(uintptr_t player_data_base_address, int rollback_frame) {
-        if (rollback_frame < 0 || rollback_frame >= 32)
-            throw std::runtime_error("Invalid rollback frame index");
-        int rollback_frame_offset = c["MemoryAddressOffsets"]["rollback_frame_offset"][0];
-
-        std::vector<std::pair<int, uintptr_t>> frame_chunk;
-
-        int frame_count_offset = c["GameDataAddress"]["frame_count"][0];
-        for (int i = 0; i < 32; i++) {
-            uintptr_t potential_second_address = player_data_base_address + (i * rollback_frame_offset);
-            int potential_frame_count = get_int_from_address(
-                potential_second_address + frame_count_offset, 4);
-            frame_chunk.emplace_back(potential_frame_count, potential_second_address);
+    // The ring's slots, newest frame first and one per frame.
+    std::vector<RingSlot> scan_ring(uintptr_t player_data_base_address, int stride, int frame_count_offset) {
+        std::vector<RingSlot> slots(RingSize);
+        for (int i = 0; i < RingSize; i++) {
+            slots[i].address = player_data_base_address + static_cast<uintptr_t>(i) * stride;
+            slots[i].frame_count = static_cast<int>(get_int_from_address(
+                slots[i].address + frame_count_offset, 4));
         }
+        order_ring(slots);
+        return slots;
+    }
 
-        std::sort(frame_chunk.begin(), frame_chunk.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
-        auto best_frame_count = frame_chunk[rollback_frame].first;
-        auto player_data_second_address = frame_chunk[rollback_frame].second;
+    // The game writes the ring in address order, so its oldest slot follows
+    // the newest one: that is the largest drop of the frame counter around
+    // the ring. A smaller drop is a rollback, after which the game simulated
+    // the same frames again into the following slots; only the latest
+    // version of each frame is kept, newest frame first.
+    static void order_ring(std::vector<RingSlot>& slots) {
+        const int size = static_cast<int>(slots.size());
+        int newest = 0;
+        int64_t largest_drop = INT64_MIN;
+        for (int i = 0; i < size; ++i) {
+            const int64_t drop = static_cast<int64_t>(slots[i].frame_count) -
+                slots[(i + 1) % size].frame_count;
+            if (drop > largest_drop) {
+                largest_drop = drop;
+                newest = i;
+            }
+        }
+        for (int i = 0; i < size; ++i) slots[i].age = (newest - i + size) % size;
+        std::sort(slots.begin(), slots.end(), [](const RingSlot& a, const RingSlot& b) {
+            return a.frame_count != b.frame_count ? a.frame_count > b.frame_count : a.age < b.age;
+        });
+        slots.erase(std::unique(slots.begin(), slots.end(), [](const RingSlot& a, const RingSlot& b) {
+            return a.frame_count == b.frame_count;
+        }), slots.end());
+    }
 
-        auto player_data_frame = get_block_of_data(player_data_second_address, rollback_frame_offset);
-
-        return { best_frame_count, player_data_frame };
+    // Both players are saved one after the other. Until the second one is
+    // written, the newest slot pairs the new first player with a second one
+    // from 32 frames ago, and its two frame counters are out of step with the
+    // previous slot's. Such a frame is left for the next poll.
+    bool is_settled(const std::vector<RingSlot>& slots, int second_counter_offset) {
+        if (!skew_check || slots.size() < 2) return true;
+        const auto skew = [&](const RingSlot& slot) {
+            return static_cast<int>(get_int_from_address(slot.address + second_counter_offset, 4)) -
+                slot.frame_count;
+        };
+        if (skew(slots[0]) == skew(slots[1])) {
+            skew_failures = 0;
+            return true;
+        }
+        if (unsettled_frame != slots[0].frame_count) {
+            unsettled_frame = slots[0].frame_count;
+            unsettled_polls = 0;
+        }
+        if (++unsettled_polls < 4) return false;
+        // It never settled. If that goes on for half a second, the counters
+        // do not advance together in this match and the check is dropped
+        // until the frame counter restarts.
+        if (++skew_failures >= 30) skew_check = false;
+        return true;
     }
 
     std::vector<uint8_t> get_block_of_data_external(uintptr_t address, int size_of_block) {

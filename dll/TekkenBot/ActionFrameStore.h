@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <string>
 
 namespace ActionFrameStore {
@@ -40,6 +41,24 @@ namespace ActionFrameStore {
         if (!(input >> token) || token != '}') return {};
         input >> std::ws;
         return input.eof() ? frames : Frames{};
+    }
+
+    // The game build the frames were learned on is kept beside the JSON file,
+    // whose format stays the one shared with the Python tools.
+    inline std::string build_path(const std::string& path) { return path + ".build"; }
+
+    inline std::optional<uint32_t> load_build(const std::string& path) {
+        std::ifstream input(build_path(path));
+        uint32_t build = 0;
+        if (!(input >> std::hex >> build) || build == 0) return std::nullopt;
+        return build;
+    }
+
+    inline bool save_build(const std::string& path, uint32_t build) {
+        std::ofstream output(build_path(path), std::ios::trunc);
+        output << std::hex << build << '\n';
+        output.close();
+        return !output.fail();
     }
 
     inline bool save(const std::string& path, const Frames& frames) {

@@ -1,7 +1,7 @@
 # Repository notes
 
 ## Build
-- Use Windows MSVC v143 and the Windows 10 SDK, in an x64 Visual Studio developer shell. The DLL's C++20/include settings are configured only for `Release|x64`; `Debug|x64` incorrectly declares an application. Use Release/x64 for verification.
+- Use Windows MSVC v143 and the Windows 10 SDK, in an x64 Visual Studio developer shell. The bundled `dll/minhook/lib/libMinHook.x64.lib` holds v143 link-time-optimized objects: a newer toolset compiles the project but cannot link it (C1047) without a MinHook library built by that toolset. The DLL's C++20/include settings are configured only for `Release|x64`; `Debug|x64` incorrectly declares an application. Use Release/x64 for verification.
 - From the repository root, build either project independently:
   ```bat
   msbuild dll\dll.vcxproj /p:Configuration=Release /p:Platform=x64 /m
@@ -15,7 +15,8 @@
 - Deploy `config/memory_address.ini` to `<DLL directory>/T8FrameOfDestruction/config/memory_address.ini`; a plain `config/` beside the DLL is insufficient. Keep this file in sync with reader changes.
 - `dll/dllmain.cpp` initializes DX12 hooks on a worker thread. The DLL is DX12-only; other renderer hooks and backend selection have been removed. Only ImGui's DX12 and Win32 backends are compiled; its demo is excluded.
 - Frame-data flow: `dll/d3d12hook.cpp` owns the reader/log, `dll/TekkenBot/GameReader.h` reads configured memory fields, `GameSnapshot.h` models them, and `GameLog.h` computes frame advantage and updates `dll/overlay.cpp` labels. Most game logic is header-defined.
-- Learned action frames persist as `actionable_frames.json` beside the runtime memory INI; practice resets retain this learning.
+- Learned action frames persist as `actionable_frames.json` beside the runtime memory INI; practice resets retain this learning. `actionable_frames.json.build` records the game build they were learned on; another build discards them.
+- `GameLog::update` re-reads the newest frames of the rollback ring with every new frame and replays the log from a checkpoint when they changed (online rollback, or a slot read mid-write). Keep every value derived from processed frames inside `GameLogState`, or it will not be restored.
 - The compiled ImGui backends are `dll/imgui/imgui_impl_*.cpp`, **not** the duplicate files under `dll/imgui/backends/`. ImGui's examples, workflows, and formatter config belong to the vendored library.
 
 ## Focused verification
@@ -27,4 +28,5 @@
   ```
 - Requires a separate Python checkout with `tools/replay_fields.py` and six captures listed in `dll/tests/README.md`; they are not bundled here. The comparison checks emission/update frames and values with both player orientations, without opening the game.
 - After conversion, replay one capture with `%TEMP%\t8_replay.exe %TEMP%\cpp_replay\jin_defs1.txt` (append `swap` to exchange players). This prints events; Python comparison is what checks expected results. Keep assertions enabled: the harness also checks signed decoding and persistence.
+- `dll/tests/contact_timing.cpp` needs no captures: a scripted model checks late contacts, whiffed and late throws, juggles, stance entries and rollback corrections. Build it like the replay harness (`tests\contact_timing.cpp TekkenBot\MoveInfoEnums.cpp`) and run it without arguments.
 - See `dll/tests/README.md` for validated move cases and capture prerequisites. Rendering/hook changes still need in-game verification (`F1` menu, `F11` unload).
