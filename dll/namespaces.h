@@ -136,6 +136,7 @@ namespace overlay {
         const std::optional<WorldPoint>& worldOrigin = std::nullopt);
     extern void SetCamera(const std::optional<CameraSnapshot>& camera);
     extern void UpdateFlyingText(uint64_t id, const std::string& text);
+    extern void RemoveFlyingText(uint64_t id);
 }
 
 namespace console {

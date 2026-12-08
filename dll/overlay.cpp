@@ -309,6 +309,11 @@ namespace overlay {
         }
     }
 
+    void RemoveFlyingText(uint64_t id) {
+        if (id == 0) return;
+        std::erase_if(flyingTexts, [id](const FlyingText& text) { return text.id == id; });
+    }
+
     void DrawTextWithOutline(ImDrawList* drawList, ImFont* font, const FlyingText& text) {
         if (text.text == "JGL" || text.text == "KND") return;
         ImVec4 outline = text.outlineColor.Value;
@@ -341,6 +346,9 @@ namespace overlay {
 
     void UpdateAndDraw(ImGuiIO& io, ImFont* font) {
         ImDrawList* drawList = ImGui::GetWindowDrawList();
+        // Fly Speed and Fade Speed are amounts per frame at 60 FPS. Scale them
+        // by the real frame time so labels last as long at any frame rate.
+        const float step = std::clamp(io.DeltaTime * 60.0f, 0.0f, 4.0f);
 
         // ��������� � ������ ��� �������� ������
         for (auto it = flyingTexts.begin(); it != flyingTexts.end(); ) {
@@ -348,9 +356,9 @@ namespace overlay {
 
             // ��������� ��������� � ������������
             bool visible = true;
-            text.speed *= text.acceleration;
+            text.speed *= std::pow(text.acceleration, step);
             if (text.worldLocked && text.worldOrigin) {
-                text.worldRise += text.speed;
+                text.worldRise += text.speed * step;
                 WorldPoint point = *text.worldOrigin;
                 point.y += text.worldRise; // Tekken world Y is vertical (game units).
                 const auto anchor = currentCamera ? currentCamera->project(point) : std::nullopt;
@@ -362,9 +370,9 @@ namespace overlay {
             }
             else {
                 // TEST/missing world data uses the ordinary screen-space flight.
-                text.position.y -= text.speed;
+                text.position.y -= text.speed * step;
             }
-            text.alpha -= menu::frameAdvantageHints.fadeSpeed;
+            text.alpha -= menu::frameAdvantageHints.fadeSpeed * step;
             text.color.Value.w = text.alpha;
 
             const auto& ring = menu::frameAdvantageHints.hitRing;

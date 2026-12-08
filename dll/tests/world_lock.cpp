@@ -32,7 +32,7 @@ int main() {
     camera.projection[0] = camera.projection[11] = 1;
     camera.projection[5] = 16.0 / 9.0; camera.projection[14] = 10;
     auto frame = [&]() {
-        ImGui::NewFrame(); overlay::Init(io, font); ImGui::Render();
+        ImGui::NewFrame(); overlay::Init(io, font, false); ImGui::Render();
     };
     auto closeEnough = [](float a, float b) { return std::abs(a - b) < .01f; };
     WorldPoint impact{0, 0, 1000};
@@ -75,6 +75,34 @@ int main() {
     overlay::SetCamera(std::nullopt);
     for (int i = 0; i < 110; ++i) frame();
     overlay::SetCamera(camera); frame(); assert(msdftext::draws.empty());
+    // Fade and flight are per frame at 60 FPS: six frames at 180 FPS advance
+    // a label as far as two frames at 60 FPS.
+    settings.flySpeed = 4;
+    const auto after = [&](float rate, int frames) {
+        const auto id = overlay::AddFlyingText("rate");
+        io.DeltaTime = 1.f / rate;
+        for (int i = 0; i < frames; ++i) frame();
+        const auto drawn = msdftext::draws.back();
+        overlay::RemoveFlyingText(id);
+        return drawn;
+    };
+    const auto slow = after(60, 2), fast = after(180, 6);
+    assert(std::abs(slow.alpha - fast.alpha) < .001f);
+    // The acceleration is applied in smaller steps, hence the small tolerance.
+    assert(std::abs(slow.position.y - fast.position.y) < .5f);
+    // A removed label is gone at once; the others are untouched.
+    io.DeltaTime = 1.f / 60;
+    frame();
+    assert(msdftext::draws.empty());
+    const auto kept = overlay::AddFlyingText("kept");
+    const auto dropped = overlay::AddFlyingText("dropped");
+    overlay::RemoveFlyingText(dropped);
+    overlay::RemoveFlyingText(0);
+    frame();
+    assert(msdftext::draws.size() == 1 && msdftext::draws[0].text == "kept");
+    overlay::RemoveFlyingText(kept);
+    frame();
+    assert(msdftext::draws.empty());
     ImGui::DestroyContext();
     std::cout << "World lock checks passed\n";
 }
