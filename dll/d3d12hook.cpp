@@ -444,6 +444,16 @@ namespace d3d12hook {
             if (!menuFont) menuFont = io.Fonts->Fonts[0];
             msdftext::Initialize(gDevice, desc.BufferDesc.Format, fontPath);
 
+            // The saved settings, as in Present: whichever of the two the
+            // game calls first performs the initialization.
+            try {
+                kv::ReadAll();
+                menu::LoadSettings();
+            }
+            catch (const std::runtime_error& e) {
+                console::AddLogError(std::format("kv::ReadAll init: {}", e.what()));
+            }
+
             inputhook::Init(desc.OutputWindow);
 
             if (!gOverlayFence) {
