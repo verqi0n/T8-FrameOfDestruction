@@ -87,7 +87,7 @@ have been enabled, or the recorded input may represent a different move.
 | Jab against continuous guard | Startup, recovery, states, block outcome, signed FA |
 | The same jab on hit | Hit outcome, damage, recovery, signed FA |
 | The same attack as Counter Hit | Outcome distinction and actual stun-field semantics |
-| Stance transition, such as Jin f4~f | Actionable-frame publication, animation change, stance-adjusted FA |
+| Stance transition, such as Jin f4~f | Actionable-frame publication, the same frame expected from the move tables one frame earlier, animation change, stance-adjusted FA |
 | Ordinary throw without a break | Tag, current move pointer, float animation timer, damage |
 | The same throw with automatic breaks | Fresh acceptance byte and transition to the metadata target |
 | Counter Hit throw | Attacker counter byte compared with the normal-throw control |
@@ -110,6 +110,13 @@ Key checks:
   in **repo:** `dll/TekkenBot/ThrowMetadata.h`, terminators, buttons, and targets.
 - A throw tag does not prove a successful break or the complete set of valid
   buttons. Metadata windows are in animation units, not necessarily game frames.
+- `[MovesetPlayerData]` holds the player-side pointers of the action-frame walk;
+  the offsets inside the move tables are in **repo:** `dll/TekkenBot/ActionFrame.h`
+  and described in `dll/tests/README.md`. Verify both with
+  `dll/tests/action_frame_probe.cpp` while stance entries are performed: every
+  publication must match the expected frame. A mismatch, or publications that
+  are never expected, means a table offset, the property id or the game's
+  routine changed; fix the header rather than adding per-move values.
 - The verified ground selector belongs to the attacker but encodes defender
   input. Constant zero values cannot validate its address; obtain positive
   changes and a control scenario.
@@ -199,9 +206,9 @@ Follow `references/room-voice-addresses.md` for the exact layouts and commands.
    replay in both orientations and compare expected values/events. Output or an
    exit code of zero alone is not a result comparison.
 3. Historical replays validate algorithms, not new memory addresses. Capture
-   gaps preclude frame-perfect timing claims. Validate action-frame learning
-   independently of potentially stale `actionable_frames.json` data, preserving
-   the user's existing file.
+   gaps preclude frame-perfect timing claims. Captures do not hold the move
+   tables: validate the action-frame walk against the running game with the
+   probe, not with replays.
 4. For C++ changes, build `Release|x64` with MSVC v143 and the Windows SDK, then
    run the affected headless tests with assertions enabled. Consult the test
    documentation for commands and external prerequisites.

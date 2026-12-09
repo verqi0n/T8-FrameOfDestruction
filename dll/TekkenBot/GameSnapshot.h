@@ -12,6 +12,7 @@
 #include "ConfigParser.h"
 #include "SpatialPosition.h"
 #include "ThrowMetadata.h"
+#include "ActionFrame.h"
 
 #undef max
 #undef min
@@ -40,6 +41,9 @@ public:
     int raw_move_timer;
     int recovery;
     int actionable_frame;
+    // What the game is about to publish in actionable_frame, worked out from
+    // the move's own data; 0 when there is nothing to expect.
+    int expected_action_frame = 0;
     int published_frame_advantage;
     int frames_til_next_move;
     MoveInfoEnums::CharacterCodes char_id;
@@ -72,6 +76,8 @@ public:
         recovery = player_data_dict.at("recovery");
         auto action = player_data_dict.find("actionable_frame");
         actionable_frame = action == player_data_dict.end() ? -1 : action->second;
+        auto expected = player_data_dict.find("expected_action_frame");
+        if (expected != player_data_dict.end()) expected_action_frame = expected->second;
         auto advantage = player_data_dict.find("published_frame_advantage");
         published_frame_advantage = advantage == player_data_dict.end() ? 0 : advantage->second;
         // for block/hit reactions startup is 0 but the raw timer still counts

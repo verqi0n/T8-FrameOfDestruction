@@ -34,67 +34,47 @@ namespace overlay {
     }
 }
 
-static void test_persistence(const std::shared_ptr<PlayerSnapshot>& template_player) {
-    char directory[MAX_PATH], path[MAX_PATH];
-    assert(GetTempPathA(MAX_PATH, directory));
-    assert(GetTempFileNameA(directory, "t8f", 0, path));
+// The frame a move can be left from: what the game published, and before that
+// what the reader expects it to publish.
+static void test_action_frame(const std::shared_ptr<PlayerSnapshot>& template_player) {
     auto player = std::make_shared<PlayerSnapshot>(*template_player);
-    player->char_id = static_cast<MoveInfoEnums::CharacterCodes>(17);
-    player->move_id = 1717;
-    player->recovery = 49;
-    player->actionable_frame = -1;
-    GameLog writer;
-    writer.set_action_frame_file(path);
-    writer.track_action_frame(true, player);
-    player->move_id = 1719;
     player->recovery = 55;
-    player->actionable_frame = 26;
-    writer.track_action_frame(true, player);
-    GameLog reader;
-    reader.set_action_frame_file(path);
-    assert(reader.get_action_frame(player) == 26);
-    player->actionable_frame = 25;
-    writer.track_action_frame(true, player);
-    assert(ActionFrameStore::load(path).at({17, 1719}) == 25);
-    // A published value belongs to the running move and wins over the table.
-    player->actionable_frame = 24;
-    assert(reader.get_action_frame(player) == 24);
-    // A run from the first frame past the learned one without a publication
-    // drops the entry; a run that was joined halfway proves nothing.
     player->actionable_frame = -1;
-    for (int timer = 20; timer <= 30; ++timer) {
-        player->raw_move_timer = timer;
-        writer.track_action_frame(true, player);
+    player->expected_action_frame = 0;
+    assert(!GameLog::get_action_frame(player));
+    player->expected_action_frame = 26;
+    assert(GameLog::get_action_frame(player) == 26);
+    // The publication belongs to the running move and replaces the expectation.
+    player->actionable_frame = 24;
+    assert(GameLog::get_action_frame(player) == 24);
+    // A frame at or past the move's end shortens nothing.
+    player->actionable_frame = 55;
+    player->expected_action_frame = 55;
+    assert(!GameLog::get_action_frame(player));
+}
+
+struct ReplayFrame {
+    int frame = 0;
+    std::shared_ptr<PlayerSnapshot> players[2];
+};
+
+// Captures hold the player fields only, not the move tables the reader walks.
+// Within one run of a move the game publishes what the reader would have
+// worked out, so the frames before the publication take it from there.
+static void expect_action_frames(std::vector<ReplayFrame>& frames) {
+    for (int side = 0; side < 2; ++side) {
+        for (size_t i = frames.size(); i-- > 1;) {
+            const auto& later = frames[i].players[side];
+            auto& earlier = frames[i - 1].players[side];
+            const int value = later->actionable_frame > 0 ? later->actionable_frame : later->expected_action_frame;
+            if (value > 0 && earlier->actionable_frame <= 0 && !earlier->expected_action_frame &&
+                earlier->char_id == later->char_id && earlier->move_id == later->move_id &&
+                earlier->raw_move_timer + 1 == later->raw_move_timer &&
+                frames[i - 1].frame + 1 == frames[i].frame) {
+                earlier->expected_action_frame = value;
+            }
+        }
     }
-    assert(ActionFrameStore::load(path).at({17, 1719}) == 25);
-    for (int timer = 1; timer <= 25; ++timer) {
-        player->raw_move_timer = timer;
-        writer.track_action_frame(true, player);
-    }
-    assert(ActionFrameStore::load(path).count({17, 1719}) == 1);
-    player->raw_move_timer = 26;
-    writer.track_action_frame(true, player);
-    assert(ActionFrameStore::load(path).count({17, 1719}) == 0);
-    // Frames learned on another game build are discarded: move IDs shift.
-    { std::ofstream output(path); output << "{\"17:1719\": 25}\n"; }
-    GameLog adopted, same_build, other_build;
-    adopted.set_action_frame_file(path, 0x6af749a0);
-    assert(adopted.get_action_frame(player) == 25);
-    assert(ActionFrameStore::load_build(path) == 0x6af749a0u);
-    same_build.set_action_frame_file(path, 0x6af749a0);
-    assert(same_build.get_action_frame(player) == 25);
-    other_build.set_action_frame_file(path, 0x6b000000);
-    assert(!other_build.get_action_frame(player));
-    assert(ActionFrameStore::load(path).empty());
-    assert(ActionFrameStore::load_build(path) == 0x6b000000u);
-    assert(DeleteFileA(ActionFrameStore::build_path(path).c_str()));
-    // Same format as Python json.dump; reject a truncated file as a whole.
-    { std::ofstream output(path); output << "{\"6:1889\": 26, \"17:1719\": 25}\n"; }
-    assert(ActionFrameStore::load(path).size() == 2);
-    { std::ofstream output(path); output << "{\"6:1889\": 26,"; }
-    assert(ActionFrameStore::load(path).empty());
-    assert(DeleteFileA(path));
-    assert(ActionFrameStore::load(path).empty());
 }
 
 int main(int argc, char** argv) {
@@ -110,11 +90,9 @@ int main(int argc, char** argv) {
     if (!(input >> count) || count > 100) return 2;
     std::vector<std::string> names(count);
     for (auto& name : names) input >> name;
-    GameLog log;
-    bool tested_persistence = false;
-    while (input >> current_frame) {
-        std::shared_ptr<PlayerSnapshot> players[2];
-        for (auto& player : players) {
+    std::vector<ReplayFrame> frames;
+    for (ReplayFrame frame; input >> frame.frame; frames.push_back(frame)) {
+        for (auto& player : frame.players) {
             std::map<std::string, int> fields;
             for (const auto& name : names) {
                 uint32_t value;
@@ -125,13 +103,15 @@ int main(int argc, char** argv) {
             }
             player = std::make_shared<PlayerSnapshot>(fields);
         }
-        if (!tested_persistence) {
-            test_persistence(players[0]);
-            tested_persistence = true;
-        }
-        if (argc > 2) std::swap(players[0], players[1]);
+    }
+    if (!frames.empty()) test_action_frame(frames.front().players[0]);
+    expect_action_frames(frames);
+    GameLog log;
+    for (auto& frame : frames) {
+        current_frame = frame.frame;
+        if (argc > 2) std::swap(frame.players[0], frame.players[1]);
         try {
-            log.track_gamedata(std::make_shared<GameSnapshot>(players[0], players[1], current_frame, false));
+            log.track_gamedata(std::make_shared<GameSnapshot>(frame.players[0], frame.players[1], current_frame, false));
         }
         catch (const std::exception& error) {
             std::cerr << "frame " << current_frame << ": " << error.what() << '\n';

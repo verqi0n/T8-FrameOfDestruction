@@ -18,7 +18,7 @@ namespace console {
 }
 
 static int current_frame;
-struct Label { std::string text; bool ring = false; bool removed = false; int frame = 0; };
+struct Label { std::string text; bool ring = false; bool removed = false; int frame = 0; int updates = 0; };
 static std::map<uint64_t, Label> labels;
 static bool print_events = false;
 
@@ -34,6 +34,7 @@ namespace overlay {
     }
     void UpdateFlyingText(uint64_t id, const std::string& text) {
         if (!labels.count(id) || labels[id].removed) return;
+        if (labels[id].text != text) ++labels[id].updates;
         labels[id].text = text;
         if (print_events) std::cout << "  " << current_frame << " update " << text << '\n';
     }
@@ -55,6 +56,7 @@ namespace {
         int cancel_end = 0;   // last frame of the input cancel windows
         int action = -1;      // published actionable frame (stance entries)
         int action_at = 2;    // frame on which the game publishes it
+        bool walked = true;   // the reader worked that frame out from the move's cancels
     };
     struct Reaction {
         int id = 0, length = 0;
@@ -185,6 +187,8 @@ namespace {
                 { "complex_move_state", fighter.complex }, { "damage_taken", fighter.damage },
                 { "move_timer", fighter.timer }, { "recovery", fighter.move.recovery },
                 { "actionable_frame", fighter.actionable },
+                { "expected_action_frame", fighter.move.action > 0 && fighter.move.walked &&
+                    fighter.timer <= fighter.move.action_at ? fighter.move.action : 0 },
                 { "published_frame_advantage", fighter.published },
                 { "char_id", fighter.character }, { "throw_tech", static_cast<int>(fighter.tech) },
                 { "input_direction", 0x20 }, { "input_attack", 0 },
@@ -230,8 +234,9 @@ namespace {
         std::exit(1);
     }
 
+    // `steady`: every label must be right when it appears, never corrected.
     void scenario(const char* name, const std::function<void(Match&)>& script,
-        const std::vector<Expected>& expected) {
+        const std::vector<Expected>& expected, bool steady = false) {
         for (bool swap : { false, true }) {
             labels.clear();
             overlay::next_id = 0;
@@ -241,6 +246,11 @@ namespace {
             match.run(5);
             script(match);
             check(title, expected);
+            for (const auto& [id, label] : labels) {
+                if (!steady || print_events || (!label.removed && !label.updates)) continue;
+                std::cerr << title << ": a label was corrected after it appeared" << std::endl;
+                std::exit(1);
+            }
         }
     }
 
@@ -363,23 +373,31 @@ int main(int argc, char** argv) {
 
     // Jin f+4~f from the address checks: 25 frames of block stun against a
     // stance entry that becomes actionable on its frame 26. The game publishes
-    // no advantage of its own while the stance can still be cancelled.
-    scenario("stance entry, first use", [](Match& m) {
-        const Move kick{ 1891, 16, 17, 49, Mid, 0 };
-        const Move stance{ 1897, 0, 0, 55, 0, 55, 26, 2 };
-        const Reaction block{ 340, 25, Outcome::BLOCKED_STANDING, 3, 11 };
-        m.act(0, kick); m.connect(0, 16, block); m.run(16);
-        m.act(0, stance); m.run(70);
-    }, { { "-1", true } });
-    scenario("stance entry published late, then repeated", [](Match& m) {
-        const Move kick{ 1891, 16, 17, 49, Mid, 0 };
-        const Move stance{ 1897, 0, 0, 55, 0, 55, 26, 6 };
-        const Reaction block{ 340, 25, Outcome::BLOCKED_STANDING, 3, 11 };
-        m.act(0, kick); m.connect(0, 16, block); m.run(16);
-        m.act(0, stance); m.run(90);
-        m.act(0, kick); m.connect(0, 16, block); m.run(16);
-        m.act(0, stance); m.run(90);
-    }, { { "-1", true }, { "-1", true } });
+    // no advantage of its own while the stance can still be cancelled, and
+    // publishes that frame a little into the stance; the reader has it from
+    // the first one, so the label is right as soon as it appears.
+    for (int publication : { 2, 6 }) {
+        scenario("stance entry", [=](Match& m) {
+            const Move kick{ 1891, 16, 17, 49, Mid, 0 };
+            const Move stance{ 1897, 0, 0, 55, 0, 55, 26, publication };
+            const Reaction block{ 340, 25, Outcome::BLOCKED_STANDING, 3, 11 };
+            m.act(0, kick); m.connect(0, 16, block); m.run(16);
+            m.act(0, stance); m.run(90);
+            m.act(0, kick); m.connect(0, 16, block); m.run(16);
+            m.act(0, stance); m.run(90);
+        }, { { "-1", true }, { "-1", true } }, true);
+        // Without the moveset walk (an INI that lacks its pointers) the label
+        // waits for the game's publication, or is measured again when it comes.
+        scenario("stance entry, publication only", [=](Match& m) {
+            const Move kick{ 1891, 16, 17, 49, Mid, 0 };
+            const Move stance{ 1897, 0, 0, 55, 0, 55, 26, publication, false };
+            const Reaction block{ 340, 25, Outcome::BLOCKED_STANDING, 3, 11 };
+            m.act(0, kick); m.connect(0, 16, block); m.run(16);
+            m.act(0, stance); m.run(90);
+            m.act(0, kick); m.connect(0, 16, block); m.run(16);
+            m.act(0, stance); m.run(90);
+        }, { { "-1", true }, { "-1", true } });
+    }
 
     // Throws lock both fighters without a hit outcome.
     scenario("throw whiff", [](Match& m) {

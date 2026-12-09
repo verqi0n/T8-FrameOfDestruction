@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <cstring>
 #include <deque>
+#include <tuple>
 #include "../helper.h"
 
 class ReadProcessMemoryException : public std::runtime_error {
@@ -35,7 +36,6 @@ private:
         console::AddLogError("Game memory read failed. The mod may be incompatible with the updated game. "
             "Update T8FrameOfDestruction and memory_address.ini. Game data reading is disabled until restart. " + reason);
     }
-    std::string action_frame_path;
     struct ThrowCache {
         uintptr_t pointer = 0;
         MoveInfoEnums::CharacterCodes character{};
@@ -44,6 +44,9 @@ private:
     // The newest frames are read again with every new one, so each side keeps
     // the rules of its last few moves rather than only the current one.
     std::deque<ThrowCache> throw_cache[2];
+    // Move, current and own moveset, character: the walked moves of a match.
+    using ActionCache = std::map<std::tuple<uintptr_t, uintptr_t, uintptr_t, int>, ActionFrameRule>;
+    ActionCache action_cache[2];
     int throw_frame = -1;
     bool skew_check = true;
     int skew_failures = 0;
@@ -57,15 +60,12 @@ public:
         process_handle = nullptr;
         in_match = false;
         std::string path_to_config = helper::GetCurrentDllDirectory() + "\\T8FrameOfDestruction\\config\\memory_address.ini";
-        action_frame_path = path_to_config.substr(0, path_to_config.find_last_of("\\/")) + "\\actionable_frames.json";
         if (!config_parser.load(path_to_config)) {
             throw std::runtime_error(std::format("Failed to load memory_address.ini path: {}", path_to_config));
         }
         c = config_parser.data();
         module_address = (uintptr_t)GetModuleHandle("Polaris-Win64-Shipping.exe");
     }
-
-    const std::string& get_action_frame_path() const { return action_frame_path; }
 
     // Same side mapping used to normalize the frame-data player snapshots.
     // Do not assume P1 when the game has not populated this field yet.
@@ -102,15 +102,6 @@ public:
         uintptr_t address = 0;
         int age = 0;  // slots written since this one
     };
-
-    // PE link timestamp of the game executable; it changes with every build.
-    uint32_t get_build_id() const {
-        if (!module_address) return 0;
-        const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_address);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-        const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(module_address + dos->e_lfanew);
-        return nt->Signature == IMAGE_NT_SIGNATURE ? nt->FileHeader.TimeDateStamp : 0;
-    }
 
     // The state `rollback_frame` frames before the newest one.
     std::shared_ptr<GameSnapshot> get_updated_state(int rollback_frame) {
@@ -186,6 +177,8 @@ public:
         if (slots.front().frame_count < throw_frame) {
             throw_cache[0].clear();
             throw_cache[1].clear();
+            action_cache[0].clear();
+            action_cache[1].clear();
             skew_check = true;
             skew_failures = 0;
         }
@@ -237,6 +230,8 @@ public:
         auto p2_snapshot = std::make_shared<PlayerSnapshot>(p2_dict);
         read_throw_player(player_data_frame, 0, *p1_snapshot, throw_cache[0]);
         read_throw_player(player_data_frame, p2_offset, *p2_snapshot, throw_cache[1]);
+        read_action_frame(player_data_frame, 0, *p1_snapshot, action_cache[0]);
+        read_action_frame(player_data_frame, p2_offset, *p2_snapshot, action_cache[1]);
         read_spatial_player(player_data_frame, 0, *p1_snapshot);
         read_spatial_player(player_data_frame, p2_offset, *p2_snapshot);
 
@@ -296,6 +291,41 @@ public:
             cached = cache.begin();
         }
         player.throw_rules = cached->rules;
+    }
+
+    // What the game is going to publish in actionable_frame for the running
+    // move, from the move's own cancels (ActionFrame.h). A move is walked
+    // once and its result kept until the frame counter restarts.
+    void read_action_frame(const std::vector<uint8_t>& data, size_t base,
+        PlayerSnapshot& player, ActionCache& cache) {
+        const auto section = c.find("MovesetPlayerData");
+        if (section == c.end()) return; // Older INIs wait for the publication.
+        auto field = [&](const char* name, auto& value) {
+            const auto entry = section->second.find(name);
+            if (entry == section->second.end() || entry->second.empty()) return false;
+            const auto offset = entry->second.front();
+            if (base > data.size() || offset > data.size() - base ||
+                sizeof(value) > data.size() - base - offset) return false;
+            std::memcpy(&value, data.data() + base + offset, sizeof(value));
+            return true;
+        };
+        uintptr_t move = 0, moveset = 0, own_moveset = 0;
+        int32_t entered = 0;
+        if (!field("move_pointer", move) || !field("moveset_pointer", moveset) ||
+            !field("frames_in_move", entered)) return;
+        field("own_moveset_pointer", own_moveset);
+        const auto key = std::make_tuple(move, moveset, own_moveset, static_cast<int>(player.char_id));
+        auto cached = cache.find(key);
+        if (cached == cache.end()) {
+            if (cache.size() >= 1024) cache.clear();
+            cached = cache.emplace(key, ReadActionFrameRule(move, { moveset, own_moveset },
+                [](uintptr_t address, void* out, size_t size) {
+                    SIZE_T bytes = 0;
+                    return address && ReadProcessMemory(GetCurrentProcess(),
+                        reinterpret_cast<LPCVOID>(address), out, size, &bytes) && bytes == size;
+                })).first;
+        }
+        player.expected_action_frame = cached->second.predict(player.raw_move_timer, entered);
     }
 
     void read_spatial_player(const std::vector<uint8_t>& data, size_t player_offset, PlayerSnapshot& player) const {

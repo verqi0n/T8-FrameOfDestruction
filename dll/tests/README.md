@@ -255,8 +255,10 @@ What it covers:
 - An attack hit out of its last startup frame never became active: no label.
 - Every hit on an airborne opponent is `JGL` (hidden text), whatever outcome
   value the combo hit reports.
-- Stance entries: Jin's f+4~f (-1) on first use, with a late publication, and
-  when repeated.
+- Stance entries: Jin's f+4~f (-1), repeated, with the game publishing the
+  actionable frame early or late. With the frame the reader works out, the
+  label is right when it appears and is never corrected; without it, the label
+  waits a frame or is measured again at the publication.
 - Rollback: the log is shown a mispredicted timeline and then the re-simulated
   frames. A predicted hit that was blocked (and the reverse), a predicted whiff
   that connected, an attack that never happened and an attack that started
@@ -272,6 +274,75 @@ re-simulated them or because a slot was read while it was being written, send
 the log back to the checkpoint taken before the first changed frame; the
 corrected frames are then replayed. The newest slot is skipped until both
 players have been written to it.
+
+## Action frames from the move tables
+
+A move that can be left before its animation ends (most stance entries)
+carries extra property `0x82ef`. When that property runs, the game walks the
+move's cancels and writes the first frame a cancel starts from, at or after the
+current one, to `actionable_frame`. `TekkenBot/ActionFrame.h` does the same walk
+on the same tables as soon as the move starts, so `GameLog` has the frame
+before the game publishes it and nothing has to be learned from earlier uses.
+
+```bat
+cl /nologo /std:c++20 /EHsc /MD /I. tests\action_frame.cpp TekkenBot\MoveInfoEnums.cpp /Fo%TEMP%\ /Fe%TEMP%\t8_action_frame.exe /link /OPT:REF
+%TEMP%\t8_action_frame.exe
+```
+
+No game needed: move tables are laid out in the test process the way the game
+lays out its own and read through the production reader. It checks the cancels
+the game leaves out (two flag patterns and six requirements), group cancels,
+the list terminator, the frame encodings of a property, a move entered
+part-way, tables that end in unreadable memory, a moveset that does not hold
+the move, and an INI without `[MovesetPlayerData]`.
+
+What the walk relies on (3.03.02, PE timestamp `0x6af749a0`):
+
+| Where | What |
+| --- | --- |
+| player `+0x3e0` | Current move |
+| player `+0x3b58` / `+0x3b50` | Current / own moveset. The current one can still be the opponent's on the first frame after a throw; the tables used are those of the moveset that holds the move |
+| player `+0x3a4` | Frames spent in the move. It restarts when a move is entered part-way; the move timer (`+0x390`) does not |
+| moveset `+0x1e0`, `+0x230`, `+0x238` | Group cancels, moves, move count (move size `0x448`) |
+| move `+0x98`, `+0x120`, `+0x138` | Cancels, animation length, extra properties |
+| property (`0x28` bytes) | `+0` frame, `+8` requirements, `+0x10` id. Frame bit 15: frames spent in the move; bit 14: every frame from that timer on; bit 13: every frame up to it; otherwise that timer. The list ends at a zero frame |
+| cancel (`0x28` bytes) | `+0` command (`0x8000` end, `0x8012` continue in the group list at index `+0x24`, `0x8013` end of that list), `+8` requirements, `+0x10` flags pointer, `+0x18` window start, `+0x20` starting frame |
+
+The game's routine is at RVA `0x18f0050`, called from the property handler at
+`0x18a58fb` with the move timer. It starts from the animation length and takes
+the lowest starting frame, not below the timer, of the cancels it counts, then
+the terminator's window start under the same condition. It leaves out a cancel
+whose flags satisfy `(flags & 0x3c00) == 0x2800` or `0x2c00`, or have
+`0x200000` set, or whose requirement list holds `0x29b`, `0x29c`, `0x3ff`,
+`0x2e9`, `0x321` or `0x322`. Requirements are not evaluated: the result
+depends on the move's data and the timer only.
+
+The reader expects a value only where the game is certain to publish it: one
+`0x82ef` property whose requirements are empty. Anything else (several such
+properties, a condition, tables it cannot read to the end) leaves the game's
+publication in charge, as before.
+
+Checked against the running game with Lili and Jin: 17 and 22 moves carry the
+property, every one with frame `0x8001` or `0x8002` and no condition. Over
+53,746 recorded frames the game published 19 times (three of Lili's stance
+entries); each time the value had been expected one frame earlier and matched.
+The 18 values of those two characters that the previous, learning version had
+collected in play match as well, and Jin's move 1897 gives 26, as in
+`address_checks_3_03_02.md`. Other characters were not loaded.
+
+To repeat that check, for instance after a game update, build the probe (a
+single source) and perform stance entries while it watches:
+
+```bat
+cl /nologo /std:c++20 /EHsc /MD /I. tests\action_frame_probe.cpp /Fo%TEMP%\ /Fe%TEMP%\t8_action_frame_probe.exe
+%TEMP%\t8_action_frame_probe.exe GAME_PID ..\config\memory_address.ini 120
+```
+
+It attaches read-only, uses the production walk, and compares what it expects
+with every publication. Exit 0: publications were seen and all matched. Exit 1:
+a mismatch (printed once per move). Exit 3: no stance entry was performed.
+`frames published without a rule` counts publications of moves the walk does
+not cover; those only fall back to the game's value.
 
 ## Replay checks
 
@@ -328,25 +399,22 @@ Verified values (block / hit):
   Text is updated by a stable ID, preserving its position/fade and avoiding a
   duplicate floating label or changes to the other player's label.
 
-Action frames are learned from `actionable_frame` (+0x5e8). The game resets it
-to -1 when a move starts and publishes it while the move runs, so a positive
-value below the recovery always belongs to the running move: it takes
-precedence over the learned table, which only covers the frames before the
-publication. A label made inside a stance entry before its publication is
-measured again when the publication arrives. An entry is dropped when its move
-runs from its first frame past the learned one without any publication.
-The game build (PE timestamp) the frames were learned on is kept in
-`actionable_frames.json.build`; frames from another build are discarded,
-because move IDs shift between game versions. Live GameLog loads
-`actionable_frames.json` beside
-`memory_address.ini` on its first update and saves changed values through a
-temporary file and atomic replacement. The JSON format matches Python:
-`{"6:1889": 26, "17:1719": 26}`. Missing/malformed files are ignored; a save
-failure is logged without discarding the in-memory learning. Resetting practice
-retains learned values. The replay harness disables live persistence and tests
-round-trip, changed values, Python JSON compatibility and malformed/missing
-files using a separate temporary file. Jin's first stance
-entry waits one frame when necessary. Heat entries wait for the matching signed
+The game publishes the frame a move can be left from in `actionable_frame`
+(+0x5e8): it resets the field to -1 when a move starts and fills it in a frame
+or two later, so a positive value below the recovery always belongs to the
+running move. Before that publication the reader supplies the same value
+itself (`expected_action_frame`, see "Action frames from the move tables"
+below), so nothing is learned or saved any more and `actionable_frames.json`
+is not read. Without the walk (an INI lacking `[MovesetPlayerData]`) a stance
+entry waits one frame for the publication when necessary, and a label made
+before it is measured again when it arrives.
+
+Captures hold the player fields only, not the move tables. The replay harness
+therefore gives the frames of a run that precede its publication the value
+published later in the same run, which is what the reader produces live. The
+Python reference learned that value from the first publication instead: on
+the first stance entry of a capture its label or revision comes one frame
+later than here. Heat entries wait for the matching signed
 pair at +0x2354 during the run-in, retaining the original strike metadata.
 No move overrides or expression evaluator are used.
 

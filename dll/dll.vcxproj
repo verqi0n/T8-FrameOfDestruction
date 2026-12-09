@@ -174,7 +174,7 @@
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="TekkenBot\ConfigParser.h" />
     <ClInclude Include="TekkenBot\GameLog.h" />
-    <ClInclude Include="TekkenBot\ActionFrameStore.h" />
+    <ClInclude Include="TekkenBot\ActionFrame.h" />
     <ClInclude Include="TekkenBot\GameReader.h" />
     <ClInclude Include="TekkenBot\GameSnapshot.h" />
     <ClInclude Include="TekkenBot\ThrowTimeline.h" />

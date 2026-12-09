@@ -8,7 +8,6 @@
 #include <memory>
 #include <optional>
 #include "GameSnapshot.h"
-#include "ActionFrameStore.h"
 #include "GameReader.h"
 #include "MoveInfoEnums.h"
 #include "../namespaces.h"
@@ -17,16 +16,8 @@
 // copyable block so that a checkpoint can be taken before every frame and
 // restored when the game rewrites its recent history.
 struct GameLogState {
-    using MoveKey = std::pair<int, int>;
     std::map<bool, int> pending;
     std::map<bool, std::shared_ptr<PlayerSnapshot>> pending_source;
-    struct ActionRun {
-        MoveKey key;
-        int timer = 0;
-        bool complete = false;   // followed from the first frame of the move
-        bool published = false;  // the game published an actionable frame during it
-    };
-    std::map<bool, ActionRun> action_runs;
     struct PendingHeat {
         std::shared_ptr<GameSnapshot> started;
         Entry entry;
@@ -70,9 +61,6 @@ class GameLog : private GameLogState {
 private:
     void* obj;  // Equivalent to Python's typing.Any
     std::vector<std::shared_ptr<GameSnapshot>> state_log;
-    std::map<MoveKey, int> action_frames;
-    std::string action_frame_file;
-    bool action_frame_file_initialized = false;
 
     // Rollback netcode re-simulates the newest frames whenever a remote input
     // was mispredicted, and a slot can be read while the game is writing it.
@@ -101,25 +89,6 @@ private:
 public:
     GameLog() : obj(nullptr) {}
 
-    // `build` identifies the game executable. Move IDs shift between game
-    // versions, so frames learned on another build are discarded.
-    void set_action_frame_file(const std::string& path, uint32_t build = 0) {
-        action_frame_file = path;
-        action_frame_file_initialized = true;
-        if (path.empty()) return;
-        const auto learned_on = ActionFrameStore::load_build(path);
-        if (build && learned_on && *learned_on != build) {
-            console::AddLog("Learned actionable frames belong to another game build; learning them again.");
-            ActionFrameStore::save(path, {});
-        }
-        else {
-            for (const auto& [key, frame] : ActionFrameStore::load(path)) {
-                action_frames.try_emplace(key, frame);
-            }
-        }
-        if (build && learned_on != build) ActionFrameStore::save_build(path, build);
-    }
-
     std::shared_ptr<PlayerSnapshot> get(bool is_p1, int frames_ago = 0) {
         if (state_log.size() <= frames_ago) {
             return nullptr;
@@ -129,9 +98,6 @@ public:
     }
 
     void update(std::shared_ptr<GameReader> game_reader) {
-        if (!action_frame_file_initialized) {
-            set_action_frame_file(game_reader->get_action_frame_path(), game_reader->get_build_id());
-        }
         // Nothing is read again until the simulation has produced a new frame,
         // however often the game presents.
         const auto known = state_log.empty() ? std::nullopt
@@ -196,8 +162,6 @@ public:
         for (int side = 0; side < 2; ++side) {
             if (timelines[side]) overlay::UpdateThrowTimeline(side, *timelines[side]);
         }
-        track_action_frame(true, game_snapshot->p1);
-        track_action_frame(false, game_snapshot->p2);
 
         void* debug_obj = nullptr;  // For debugging
         if (debug_obj != obj) {
@@ -233,6 +197,7 @@ public:
             a.complex_state == b.complex_state && a.damage_taken == b.damage_taken &&
             a.raw_move_timer == b.raw_move_timer && a.recovery == b.recovery &&
             a.actionable_frame == b.actionable_frame &&
+            a.expected_action_frame == b.expected_action_frame &&
             a.published_frame_advantage == b.published_frame_advantage &&
             a.char_id == b.char_id && a.throw_tech == b.throw_tech &&
             a.input_button == b.input_button && a.stun_state == b.stun_state &&
@@ -931,43 +896,13 @@ public:
         return player->actionable_frame > 0 && player->actionable_frame < player->recovery;
     }
 
-    void save_action_frames() {
-        if (!action_frame_file.empty() && !ActionFrameStore::save(action_frame_file, action_frames)) {
-            console::AddLogError("Could not save actionable frames: " + action_frame_file);
-        }
-    }
-
-    void track_action_frame(bool is_p1, const std::shared_ptr<PlayerSnapshot>& player) {
-        MoveKey key{ static_cast<int>(player->char_id), player->move_id };
-        auto& run = action_runs[is_p1];
-        if (run.key != key || player->raw_move_timer != run.timer + 1) {
-            run = { key, 0, player->raw_move_timer == 1, false };
-        }
-        run.timer = player->raw_move_timer;
-        auto learned = action_frames.find(key);
-        if (has_live_action_frame(player)) {
-            run.published = true;
-            if (learned != action_frames.end() && learned->second == player->actionable_frame) return;
-            action_frames[key] = player->actionable_frame;
-            save_action_frames();
-        }
-        else if (learned != action_frames.end() && run.complete && !run.published &&
-            run.timer > learned->second) {
-            // The move ran past the learned frame and the game never published
-            // one: the entry does not hold here (another context, or a move
-            // that took over this ID). Keeping it would shorten every recovery
-            // of this move.
-            action_frames.erase(learned);
-            save_action_frames();
-        }
-    }
-
-    std::optional<int> get_action_frame(const std::shared_ptr<PlayerSnapshot>& player) const {
-        // The learned table only covers the frames before the publication.
+    // The frame the running move can be left from, when that is before its
+    // end. Until the game publishes it, it is the frame the reader worked out
+    // from the move's cancels: the very value the game is about to publish.
+    static std::optional<int> get_action_frame(const std::shared_ptr<PlayerSnapshot>& player) {
         if (has_live_action_frame(player)) return player->actionable_frame;
-        auto found = action_frames.find({ static_cast<int>(player->char_id), player->move_id });
-        if (found != action_frames.end() && found->second > 0 && found->second < player->recovery) {
-            return found->second;
+        if (player->expected_action_frame > 0 && player->expected_action_frame < player->recovery) {
+            return player->expected_action_frame;
         }
         return std::nullopt;
     }
