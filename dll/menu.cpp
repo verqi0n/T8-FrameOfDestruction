@@ -168,8 +168,10 @@ namespace menu {
         return std::isfinite(height) && height > 0.0f ? height / 18.0f : 0.0f;
     }
 
+    // kv::userSettings is null when the settings file could not be opened:
+    // every value then takes its default, and nothing is saved.
     std::string getValue(const std::string& section, const std::string& key, const std::string& defaultVal) {
-        if (kv::userSettings->HasKey(key, section)) {
+        if (kv::userSettings && kv::userSettings->HasKey(key, section)) {
             return kv::userSettings->GetValue(key, section);
         }
 
@@ -177,11 +179,16 @@ namespace menu {
     }
 
     void setKey(const std::string& section, const std::string& key, const std::string& value) {
-        kv::userSettings->SetKey(key, value, section);
+        if (kv::userSettings) kv::userSettings->SetKey(key, value, section);
     }
 
     // Сохранение всех настроек в INI файл
     static bool SaveSettings(bool notify) {
+        if (!kv::userSettings) {
+            Notify("SAVE FAILED", "Could not write the settings file.");
+            DebugLog("[menu] No settings file to save to\n");
+            return false;
+        }
         if (kv::userSettings->HasKey("microphone_test", "VoiceChat"))
             kv::userSettings->RemoveKey("microphone_test", "VoiceChat");
         setKey("VoiceChat", "microphone_hotkey", std::to_string(VoiceChat::microphoneHotkey.load()));
@@ -291,56 +298,44 @@ namespace menu {
         } catch (...) { VoiceChat::microphoneHotkey = 0; }
         frameAdvantageHints.enabled = getValue("FrameAdvantageHints", "enabled", defaultFrameAdvantageHints.enabled ? "true" : "false") == "true";
         frameAdvantageHints.throwTimeline = getValue("FrameAdvantageHints", "throwTimeline", "true") == "true";
-        const auto throwSetting = [&](const char* key, float fallback, float low, float high) {
+        // A value that is missing, is not a number or is out of range takes
+        // its default or the nearest limit instead of throwing: one bad line
+        // in the file would leave every setting after it unread.
+        const auto number = [&](const std::string& key, float fallback, float low, float high) {
             try {
                 const float value = std::stof(getValue("FrameAdvantageHints", key, std::to_string(fallback)));
                 return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
             } catch (...) { return fallback; }
         };
-        frameAdvantageHints.throwCardStyle = static_cast<int>(throwSetting("throwCardStyle", static_cast<float>(defaultFrameAdvantageHints.throwCardStyle), 0, 2));
-        frameAdvantageHints.throwCardDuration = throwSetting("throwCardDuration", 5, 1, 15);
-        frameAdvantageHints.throwCardFade = throwSetting("throwCardFade", 1, 0, 3);
+        frameAdvantageHints.throwCardStyle = static_cast<int>(number("throwCardStyle", static_cast<float>(defaultFrameAdvantageHints.throwCardStyle), 0, 2));
+        frameAdvantageHints.throwCardDuration = number("throwCardDuration", 5, 1, 15);
+        frameAdvantageHints.throwCardFade = number("throwCardFade", 1, 0, 3);
         frameAdvantageHints.startPositionMode = getValue("FrameAdvantageHints", "startPositionMode",
             std::to_string(defaultFrameAdvantageHints.startPositionMode)) == "0" ? 0 : 1;
         frameAdvantageHints.lockToWorld = getValue("FrameAdvantageHints", "lockToWorld",
             defaultFrameAdvantageHints.lockToWorld ? "true" : "false") == "true";
-        frameAdvantageHints.fontSize = std::stof(getValue("FrameAdvantageHints", "fontSize", std::to_string(DefaultFontSize())));
+        // Zero stands for a size that fits the screen, which Init works out.
+        frameAdvantageHints.fontSize = number("fontSize", DefaultFontSize(), 0, 1000);
         frameAdvantageHints.fontShadow = getValue("FrameAdvantageHints", "fontShadow", defaultFrameAdvantageHints.fontShadow ? "true" : "false") == "true";
-        frameAdvantageHints.outlineThickness = throwSetting("outlineThickness", defaultFrameAdvantageHints.outlineThickness, 0, 12);
-        frameAdvantageHints.outlineColor[0] = throwSetting("outlineColor_r", defaultFrameAdvantageHints.outlineColor[0], 0, 1);
-        frameAdvantageHints.outlineColor[1] = throwSetting("outlineColor_g", defaultFrameAdvantageHints.outlineColor[1], 0, 1);
-        frameAdvantageHints.outlineColor[2] = throwSetting("outlineColor_b", defaultFrameAdvantageHints.outlineColor[2], 0, 1);
-        frameAdvantageHints.flySpeed = std::stof(getValue("FrameAdvantageHints", "flySpeed", std::to_string(defaultFrameAdvantageHints.flySpeed)));
-        frameAdvantageHints.fadeSpeed = std::stof(getValue("FrameAdvantageHints", "fadeSpeed", std::to_string(defaultFrameAdvantageHints.fadeSpeed)));
+        frameAdvantageHints.outlineThickness = number("outlineThickness", defaultFrameAdvantageHints.outlineThickness, 0, 12);
+        const auto color = [&](const std::string& name, float* rgb, const float* fallback) {
+            const char* channels[] = { "_r", "_g", "_b" };
+            for (int c = 0; c < 3; ++c) rgb[c] = number(name + channels[c], fallback[c], 0, 1);
+        };
+        color("outlineColor", frameAdvantageHints.outlineColor, defaultFrameAdvantageHints.outlineColor);
+        frameAdvantageHints.flySpeed = number("flySpeed", defaultFrameAdvantageHints.flySpeed, 0, 100);
+        // Never zero: a label is only removed once it has faded out.
+        frameAdvantageHints.fadeSpeed = number("fadeSpeed", defaultFrameAdvantageHints.fadeSpeed, 0.001f, 1);
 
         // Загружаем цвета
-        frameAdvantageHints.color0[0] = std::stof(getValue("FrameAdvantageHints", "color0_r", std::to_string(defaultFrameAdvantageHints.color0[0])));
-        frameAdvantageHints.color0[1] = std::stof(getValue("FrameAdvantageHints", "color0_g", std::to_string(defaultFrameAdvantageHints.color0[1])));
-        frameAdvantageHints.color0[2] = std::stof(getValue("FrameAdvantageHints", "color0_b", std::to_string(defaultFrameAdvantageHints.color0[2])));
-
-        frameAdvantageHints.colorLargePlus[0] = std::stof(getValue("FrameAdvantageHints", "colorLargePlus_r", std::to_string(defaultFrameAdvantageHints.colorLargePlus[0])));
-        frameAdvantageHints.colorLargePlus[1] = std::stof(getValue("FrameAdvantageHints", "colorLargePlus_g", std::to_string(defaultFrameAdvantageHints.colorLargePlus[1])));
-        frameAdvantageHints.colorLargePlus[2] = std::stof(getValue("FrameAdvantageHints", "colorLargePlus_b", std::to_string(defaultFrameAdvantageHints.colorLargePlus[2])));
-
-        frameAdvantageHints.colorMediumPlus[0] = std::stof(getValue("FrameAdvantageHints", "colorMedimPlus_r", std::to_string(defaultFrameAdvantageHints.colorMediumPlus[0])));
-        frameAdvantageHints.colorMediumPlus[1] = std::stof(getValue("FrameAdvantageHints", "colorMedimPlus_g", std::to_string(defaultFrameAdvantageHints.colorMediumPlus[1])));
-        frameAdvantageHints.colorMediumPlus[2] = std::stof(getValue("FrameAdvantageHints", "colorMedimPlus_b", std::to_string(defaultFrameAdvantageHints.colorMediumPlus[2])));
-
-        frameAdvantageHints.colorSmallPlus[0] = std::stof(getValue("FrameAdvantageHints", "colorSmallPlus_r", std::to_string(defaultFrameAdvantageHints.colorSmallPlus[0])));
-        frameAdvantageHints.colorSmallPlus[1] = std::stof(getValue("FrameAdvantageHints", "colorSmallPlus_g", std::to_string(defaultFrameAdvantageHints.colorSmallPlus[1])));
-        frameAdvantageHints.colorSmallPlus[2] = std::stof(getValue("FrameAdvantageHints", "colorSmallPlus_b", std::to_string(defaultFrameAdvantageHints.colorSmallPlus[2])));
-
-        frameAdvantageHints.colorLargeMinus[0] = std::stof(getValue("FrameAdvantageHints", "colorLargeMinus_r", std::to_string(defaultFrameAdvantageHints.colorLargeMinus[0])));
-        frameAdvantageHints.colorLargeMinus[1] = std::stof(getValue("FrameAdvantageHints", "colorLargeMinus_g", std::to_string(defaultFrameAdvantageHints.colorLargeMinus[1])));
-        frameAdvantageHints.colorLargeMinus[2] = std::stof(getValue("FrameAdvantageHints", "colorLargeMinus_b", std::to_string(defaultFrameAdvantageHints.colorLargeMinus[2])));
-
-        frameAdvantageHints.colorMediumMinus[0] = std::stof(getValue("FrameAdvantageHints", "colorMediumMinus_r", std::to_string(defaultFrameAdvantageHints.colorMediumMinus[0])));
-        frameAdvantageHints.colorMediumMinus[1] = std::stof(getValue("FrameAdvantageHints", "colorMediumMinus_g", std::to_string(defaultFrameAdvantageHints.colorMediumMinus[1])));
-        frameAdvantageHints.colorMediumMinus[2] = std::stof(getValue("FrameAdvantageHints", "colorMediumMinus_b", std::to_string(defaultFrameAdvantageHints.colorMediumMinus[2])));
-
-        frameAdvantageHints.colorSmallMinus[0] = std::stof(getValue("FrameAdvantageHints", "colorSmallMinus_r", std::to_string(defaultFrameAdvantageHints.colorSmallMinus[0])));
-        frameAdvantageHints.colorSmallMinus[1] = std::stof(getValue("FrameAdvantageHints", "colorSmallMinus_g", std::to_string(defaultFrameAdvantageHints.colorSmallMinus[1])));
-        frameAdvantageHints.colorSmallMinus[2] = std::stof(getValue("FrameAdvantageHints", "colorSmallMinus_b", std::to_string(defaultFrameAdvantageHints.colorSmallMinus[2])));
+        color("color0", frameAdvantageHints.color0, defaultFrameAdvantageHints.color0);
+        color("colorLargePlus", frameAdvantageHints.colorLargePlus, defaultFrameAdvantageHints.colorLargePlus);
+        // The misspelling is the name these have in every saved file.
+        color("colorMedimPlus", frameAdvantageHints.colorMediumPlus, defaultFrameAdvantageHints.colorMediumPlus);
+        color("colorSmallPlus", frameAdvantageHints.colorSmallPlus, defaultFrameAdvantageHints.colorSmallPlus);
+        color("colorLargeMinus", frameAdvantageHints.colorLargeMinus, defaultFrameAdvantageHints.colorLargeMinus);
+        color("colorMediumMinus", frameAdvantageHints.colorMediumMinus, defaultFrameAdvantageHints.colorMediumMinus);
+        color("colorSmallMinus", frameAdvantageHints.colorSmallMinus, defaultFrameAdvantageHints.colorSmallMinus);
 
         frameAdvantageHints.debugInfo = getValue("FrameAdvantageHints", "debugInfo", defaultFrameAdvantageHints.debugInfo ? "true" : "false") == "true";
 

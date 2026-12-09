@@ -106,8 +106,34 @@ int main() {
     ImGui::GetIO().DisplaySize = ImVec2(3840, 2160);
     menu::ResetToDefaults(); checkDefaults(120);
     reset.Read(); customize(); menu::LoadSettings(); checkDefaults(120);
-    std::filesystem::remove(path);
+    // A file edited by hand. What is not a number or is out of range takes its
+    // default or the nearest limit, and the lines after it are still read.
+    {
+        std::ofstream edited(path, std::ios::trunc);
+        edited << "[FrameAdvantageHints]\n"
+            "fontSize=abc\nflySpeed=\nfadeSpeed=-1\n"
+            "color0_r=nan\ncolor0_g=7\ncolor0_b=0.5\n"
+            "colorLargePlus_r=1e99\ncolorSmallMinus_b=x\n"
+            "debugInfo=true\n";
+    }
+    ini::Config edited(path.string()); edited.Read(); kv::userSettings = &edited;
+    menu::frameAdvantageHints = FrameAdvantageHints{};
+    menu::LoadSettings();
+    {
+        const auto& s = menu::frameAdvantageHints;
+        const FrameAdvantageHints defaults;
+        assert(s.fontSize == 120 && s.flySpeed == defaults.flySpeed);
+        assert(s.fadeSpeed > 0 && s.fadeSpeed < .002f); // Zero would keep every label forever.
+        assert(s.color0[0] == 1 && s.color0[1] == 1 && s.color0[2] == .5f);
+        assert(std::abs(s.colorLargePlus[0] - defaults.colorLargePlus[0]) < 1e-6f);
+        assert(std::abs(s.colorSmallMinus[2] - defaults.colorSmallMinus[2]) < 1e-6f);
+        assert(s.debugInfo);
+    }
+    // No settings file at all: defaults, and saving fails without a crash.
     kv::userSettings = nullptr;
+    customize(); menu::LoadSettings(); checkDefaults(120);
+    menu::SaveAllSettings();
+    std::filesystem::remove(path);
     ImGui::DestroyContext();
     std::cout << "Neon defaults and settings reset/save/reload checks passed\n";
 }
