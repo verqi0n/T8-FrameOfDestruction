@@ -5,7 +5,7 @@
 namespace console { extern std::vector<std::string> items; void ClearLog(); }
 namespace globals { const std::string appVersion = "test"; }
 namespace menu { void LoadSettings() {} }
-namespace kv { void ReadAll() {} }
+namespace kv { ini::Config* userSettings = nullptr; void ReadAll() {} }
 namespace overlay {
     uint64_t AddFlyingText(const std::string&, const std::optional<ScreenAnchor>&,
         const std::string&, const std::optional<WorldPoint>&) { return 0; }

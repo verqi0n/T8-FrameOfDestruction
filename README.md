@@ -11,7 +11,7 @@ This software is intended for educational purposes only.
 - Real-time frame advantage on hit and block, shown as color-coded floating text.
 - Hit-type rings and optional world-locked indicators that follow the camera.
 - Throw-break timelines showing break windows, input timing and results, including tackles and ground throws. Break buttons are revealed after the result.
-- Automatic learning and persistence of actionable frames between sessions.
+- Stance entries and other moves that can be left early are measured from the move's own data, so their labels are right from the first use.
 - Steam voice chat in matches, Fight Lounge and Player Match custom rooms, with support for multiple simultaneous speakers. Participants need compatible versions of the mod.
 - Voice participant list with Steam avatars, game and Steam names, connection ping, speaking levels, individual mute and volume controls. Click an avatar to open the Steam profile in the overlay.
 - Voice avatars with speaking and microphone-state indicators: above connected players in Fight Lounge, in a horizontal row in custom rooms, and at fighter HUD positions during your match. Spectators remain in the participant menu.
@@ -36,7 +36,10 @@ Run from the repository root (a developer shell is not required):
 powershell -ExecutionPolicy Bypass -File .\build-release.ps1
 ```
 
-Builds Release/x64 and creates `artifacts/T8-FrameOfDestruction-yyyy-MM-dd-HHmmss.zip`.
+Builds Release/x64 and creates three archives in `artifacts/`:
+`T8-FrameOfDestruction-<yyyyMMddHHmm>-build.zip`, the same build as
+`...-online-restricted-build.zip` (frame hints hidden in online matches) and
+`T8-VoiceOfDestruction-<yyyyMMddHHmm>-build.zip` (voice chat only).
 Downloads the pinned x64 Ultimate ASI Loader automatically. To use a local loader:
 
 ```powershell

@@ -61,6 +61,19 @@ pointer trail, the ring offsets, a player field, `facing`) is reported by name,
 once, where an empty entry used to be followed to the game's own module header
 or indexed out of bounds.
 
+## Console log
+
+From `dll/` in an x64 Visual Studio developer prompt (keep assertions enabled):
+
+```bat
+cl /nologo /std:c++20 /EHsc /MD /Gy /I. tests\console_log.cpp console.cpp ini.cpp helper.cpp VoiceChat\LoungeReader.cpp imgui\imgui.cpp imgui\imgui_draw.cpp imgui\imgui_tables.cpp imgui\imgui_widgets.cpp /Fo%TEMP%\ /Fe%TEMP%\t8_console_log.exe /link /OPT:REF
+%TEMP%\t8_console_log.exe
+```
+
+Checks the timestamp in front of every line, that a message of several lines
+becomes one entry per line, the `[ERROR]` prefix, four threads writing at
+once, and that the history keeps its newest 1000 lines.
+
 ## Menu layout check
 
 From `dll/` in an x64 Visual Studio developer prompt (keep assertions enabled):
