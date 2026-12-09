@@ -18,9 +18,9 @@
 #undef min
 
 struct Entry {
-    int char_id;
+    int char_id = 0;
     std::string char_name;
-    bool is_player;
+    bool is_player = false;
     std::string move_id;
     std::string fa;
     std::string hit_type;
@@ -65,15 +65,23 @@ public:
     std::vector<ThrowBreakRule> throw_rules;
 
     PlayerSnapshot(const std::map<std::string, int>& player_data_dict) {
-        move_id = player_data_dict.at("move_id");
-        simple_state = static_cast<MoveInfoEnums::SimpleMoveStates>(player_data_dict.at("simple_move_state"));
-        attack_type = static_cast<MoveInfoEnums::AttackType>(player_data_dict.at("attack_type"));
-        startup = player_data_dict.at("attack_startup");
-        complex_state = static_cast<MoveInfoEnums::ComplexMoveStates>(player_data_dict.at("complex_move_state"));
-        damage_taken = player_data_dict.at("damage_taken");
-        raw_move_timer = player_data_dict.at("move_timer");
+        // Names the field that is missing, which std::map::at does not.
+        const auto field = [&](const char* name) {
+            const auto entry = player_data_dict.find(name);
+            if (entry == player_data_dict.end())
+                throw std::out_of_range(std::string("player data has no \"") + name +
+                    "\" field; check [PlayerDataAddress] in memory_address.ini");
+            return entry->second;
+        };
+        move_id = field("move_id");
+        simple_state = static_cast<MoveInfoEnums::SimpleMoveStates>(field("simple_move_state"));
+        attack_type = static_cast<MoveInfoEnums::AttackType>(field("attack_type"));
+        startup = field("attack_startup");
+        complex_state = static_cast<MoveInfoEnums::ComplexMoveStates>(field("complex_move_state"));
+        damage_taken = field("damage_taken");
+        raw_move_timer = field("move_timer");
         move_timer = (startup == 0) ? 0 : raw_move_timer;
-        recovery = player_data_dict.at("recovery");
+        recovery = field("recovery");
         auto action = player_data_dict.find("actionable_frame");
         actionable_frame = action == player_data_dict.end() ? -1 : action->second;
         auto expected = player_data_dict.find("expected_action_frame");
@@ -83,9 +91,9 @@ public:
         // for block/hit reactions startup is 0 but the raw timer still counts
         // the frames already spent in the reaction
         frames_til_next_move = recovery - raw_move_timer;
-        char_id = static_cast<MoveInfoEnums::CharacterCodes>(player_data_dict.at("char_id"));
+        char_id = static_cast<MoveInfoEnums::CharacterCodes>(field("char_id"));
         throw_tech = static_cast<MoveInfoEnums::ThrowTechs>(
-            static_cast<uint32_t>(player_data_dict.at("throw_tech")));
+            static_cast<uint32_t>(field("throw_tech")));
         // Match Python's safeEnum: unrelated/unknown field values are NONE,
         // not a throw break. Otherwise Heat captures can enter get_throw_break.
         switch (throw_tech) {
@@ -97,11 +105,11 @@ public:
         default:
             throw_tech = MoveInfoEnums::ThrowTechs::NONE;
         }
-        input_direction = static_cast<MoveInfoEnums::InputDirectionCodes>(player_data_dict.at("input_direction"));
+        input_direction = static_cast<MoveInfoEnums::InputDirectionCodes>(field("input_direction"));
         input_button = static_cast<MoveInfoEnums::InputAttackCodes>(
-            player_data_dict.at("input_attack") % static_cast<int>(MoveInfoEnums::InputAttackCodes::xRAGE));
-        stun_state = static_cast<MoveInfoEnums::StunStates>(player_data_dict.at("stun_type"));
-        hit_outcome = static_cast<MoveInfoEnums::HitOutcome>(player_data_dict.at("hit_outcome"));
+            field("input_attack") % static_cast<int>(MoveInfoEnums::InputAttackCodes::xRAGE));
+        stun_state = static_cast<MoveInfoEnums::StunStates>(field("stun_type"));
+        hit_outcome = static_cast<MoveInfoEnums::HitOutcome>(field("hit_outcome"));
     }
 };
 

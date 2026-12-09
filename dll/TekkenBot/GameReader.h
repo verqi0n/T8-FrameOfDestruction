@@ -5,8 +5,11 @@
 #include "ConfigParser.h"
 #include "GameSnapshot.h"
 #include "../namespaces.h"
+#include <algorithm>
+#include <cctype>
 #include <format>
 #include <iomanip>
+#include <sstream>
 #include <cstring>
 #include <deque>
 #include <tuple>
@@ -54,6 +57,30 @@ private:
     int unsettled_polls = 0;
     std::map<std::string, std::map<std::string, std::vector<uintptr_t>>> c;
 
+    // An entry the reader cannot work without. A missing one is reported by
+    // name: an empty pointer trail would otherwise end at the module's own
+    // base, and an empty list of offsets has no first element to take.
+    const std::vector<uintptr_t>& setting(const char* section, const char* key) const {
+        const auto group = c.find(section);
+        if (group != c.end()) {
+            const auto entry = group->second.find(key);
+            if (entry != group->second.end() && !entry->second.empty()) return entry->second;
+        }
+        throw std::runtime_error(std::format(
+            "memory_address.ini: [{}] {} is missing or is not a list of hexadecimal numbers", section, key));
+    }
+
+    // The first value of such an entry, as an offset inside a block. Blocks
+    // are a few hundred kilobytes; the limit also keeps the sum of two
+    // offsets inside an int.
+    int offset_setting(const char* section, const char* key) const {
+        static constexpr uintptr_t Limit = 0x10000000;
+        const uintptr_t value = setting(section, key).front();
+        if (value > Limit)
+            throw std::runtime_error(std::format("memory_address.ini: [{}] {} is out of range", section, key));
+        return static_cast<int>(value);
+    }
+
 public:
     GameReader() {
         pid = DWORD(0);
@@ -72,7 +99,7 @@ public:
     std::optional<bool> read_local_is_p1() {
         if (reading_disabled) return std::nullopt;
         try {
-            const auto side = get_8_bytes_at_end_of_pointer_trail(c.at("NonPlayerDataAddresses").at("opponent_side"));
+            const auto side = get_8_bytes_at_end_of_pointer_trail(setting("NonPlayerDataAddresses", "opponent_side"));
             if (side <= 1) return side == 1;
         } catch (...) {}
         return std::nullopt;
@@ -150,7 +177,7 @@ public:
 
     std::vector<std::shared_ptr<GameSnapshot>> read_states(int first, int count, std::optional<int> known) {
         if (reading_disabled) return {};
-        auto pointers = c["MemoryAddressOffsets"]["player_data_pointer_offset"];
+        const auto& pointers = setting("MemoryAddressOffsets", "player_data_pointer_offset");
         uintptr_t player_data_base_address = 0;
         try {
             player_data_base_address = get_8_bytes_at_end_of_pointer_trail(pointers);
@@ -169,9 +196,9 @@ public:
             in_match = true;
         }
 
-        const int stride = c["MemoryAddressOffsets"]["rollback_frame_offset"][0];
-        const int p2_offset = c["MemoryAddressOffsets"]["p2_data_offset"][0];
-        const int frame_count_offset = c["GameDataAddress"]["frame_count"][0];
+        const int stride = offset_setting("MemoryAddressOffsets", "rollback_frame_offset");
+        const int p2_offset = offset_setting("MemoryAddressOffsets", "p2_data_offset");
+        const int frame_count_offset = offset_setting("GameDataAddress", "frame_count");
         const auto slots = scan_ring(player_data_base_address, stride, frame_count_offset);
         if (slots.empty() || (known && slots.front().frame_count == *known)) return {};
         if (slots.front().frame_count < throw_frame) {
@@ -185,10 +212,11 @@ public:
         throw_frame = slots.front().frame_count;
         if (!is_settled(slots, p2_offset + frame_count_offset)) return {};
 
+        // Without the entry the side is as unknown as after a failed read.
         bool is_player_player_one;
         try {
             is_player_player_one = get_8_bytes_at_end_of_pointer_trail(
-                c["NonPlayerDataAddresses"]["opponent_side"]) == 1;
+                setting("NonPlayerDataAddresses", "opponent_side")) == 1;
         }
         catch (...) {
             is_player_player_one = true;
@@ -216,12 +244,14 @@ public:
         std::map<std::string, int> p1_dict;
         std::map<std::string, int> p2_dict;
 
-        for (const auto& player_data_entry : c["PlayerDataAddress"]) {
+        const auto fields = c.find("PlayerDataAddress");
+        if (fields == c.end()) throw std::runtime_error("memory_address.ini: [PlayerDataAddress] is missing");
+        for (const auto& player_data_entry : fields->second) {
             const std::string& name = player_data_entry.first;
-            const std::vector<uintptr_t>& values = player_data_entry.second;
+            const int offset = offset_setting("PlayerDataAddress", name.c_str());
 
-            int p1_value = get_4_bytes_from_data_block(player_data_frame, values[0]);
-            int p2_value = get_4_bytes_from_data_block(player_data_frame, values[0] + p2_offset);
+            int p1_value = get_4_bytes_from_data_block(player_data_frame, offset);
+            int p2_value = get_4_bytes_from_data_block(player_data_frame, offset + p2_offset);
             p1_dict[name] = p1_value;
             p2_dict[name] = p2_value;
         }
@@ -240,7 +270,7 @@ public:
         }
 
         int raw_facing = get_4_bytes_from_data_block(
-            player_data_frame, c["GameDataAddress"]["facing"][0]);
+            player_data_frame, offset_setting("GameDataAddress", "facing"));
         bool facing_bool = raw_facing ^ is_player_player_one;
 
         return std::make_shared<GameSnapshot>(p1_snapshot, p2_snapshot, frame_count, facing_bool);

@@ -52,6 +52,15 @@ pages, reads across a protected page boundary, freed memory, and short frame
 buffers. Checks that a failed read logs an update instruction once and disables
 subsequent game-data reads. Uses a temporary config; no game required.
 
+It also covers `memory_address.ini` itself, which is edited by hand after a
+game update. A byte order mark, tabs, commas, comments and CRLF line ends do
+not change what is read. A value that is not a hexadecimal number (`0x1G40`,
+`-0x10`, more than 64 bits) makes its whole entry count as missing instead of
+being read as some other number. And what the reader cannot work without (the
+pointer trail, the ring offsets, a player field, `facing`) is reported by name,
+once, where an empty entry used to be followed to the game's own module header
+or indexed out of bounds.
+
 ## Menu layout check
 
 From `dll/` in an x64 Visual Studio developer prompt (keep assertions enabled):
