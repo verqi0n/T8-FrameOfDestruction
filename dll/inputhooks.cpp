@@ -56,6 +56,16 @@ namespace inputhook {
             globals::mainWindow = nullptr;
     }
 
+    // What the menu takes away from the game while it has the input. Every
+    // other message still has to reach the game with the menu open: that its
+    // window was resized, deactivated or closed, among the rest.
+    static bool IsInputMessage(UINT uMsg)
+    {
+        return (uMsg >= WM_KEYFIRST && uMsg <= WM_KEYLAST) ||
+            (uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST) ||
+            uMsg == WM_INPUT || uMsg == WM_SETCURSOR;
+    }
+
     LRESULT APIENTRY WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     {
         // Look up the original WndProc for this specific window
@@ -66,7 +76,7 @@ namespace inputhook {
         {
             ImGui_ImplWin32_WndProcHandler(hwnd, uMsg, wParam, lParam);
             ImGuiIO& io = ImGui::GetIO();
-            if (io.WantCaptureMouse || io.WantCaptureKeyboard)
+            if ((io.WantCaptureMouse || io.WantCaptureKeyboard) && IsInputMessage(uMsg))
             {
                 switch (uMsg)
                 {
@@ -76,8 +86,9 @@ namespace inputhook {
                 case WM_RBUTTONUP:
                 case WM_MBUTTONUP:
                 case WM_XBUTTONUP:
-                    if (original)
-                        return CallWindowProc(original, hwnd, uMsg, wParam, lParam);
+                    break; // The game still has to see the release.
+                case WM_INPUT:
+                    // The system asks for this one even when the input is not used.
                     return DefWindowProc(hwnd, uMsg, wParam, lParam);
                 default:
                     return TRUE;
