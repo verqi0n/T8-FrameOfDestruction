@@ -48,6 +48,8 @@ constexpr UINT WM_HOST_ECHO = WM_APP + 0x51;
 // A key that means nothing to the menu or to Windows.
 constexpr WPARAM TestKey = VK_F13;
 constexpr LPARAM TestKeyDown = 0x00640001, TestKeyUp = static_cast<LPARAM>(0xC0640001);
+// DEVANAGARI OM: a character that no ANSI code page of Windows holds.
+constexpr WPARAM TestCharacter = 0x0950;
 constexpr wchar_t StagedDll[] = L"t8_hook_host_target.dll";
 constexpr DXGI_FORMAT Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr float ClearColor[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
@@ -196,6 +198,7 @@ bool PatchImport(HMODULE module, const char* library, const char* function, void
 // --- The window, on the main thread -----------------------------------------
 
 std::atomic<long> hostKeyDowns{ 0 }, hostKeyUps{ 0 }, hostMouseMoves{ 0 }, lateCalls{ 0 }, lostEchoes{ 0 };
+std::atomic<unsigned long long> hostCharacter{ 0 };
 std::atomic<bool> traffic{ false };
 WNDPROC lateOriginal = nullptr;
 
@@ -211,6 +214,9 @@ LRESULT CALLBACK HostWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         break;
     case WM_MOUSEMOVE:
         ++hostMouseMoves;
+        return 0;
+    case WM_CHAR:
+        hostCharacter = wParam;
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -526,6 +532,15 @@ void RunCycle(const Scenario& scenario, int cycle) {
     SendMessageW(window, WM_KEYDOWN, TestKey, TestKeyDown);
     SendMessageW(window, WM_KEYUP, TestKey, TestKeyUp);
     Expect(hostKeyDowns == downs + 1 && hostKeyUps == ups + 1, "with the menu closed the game gets the keyboard");
+    // The game's window takes its text in Unicode, and has to go on doing so
+    // with the DLL's procedure in front of its own. As an ANSI window it
+    // would get every character through the code page, and one that the
+    // code page does not hold as a question mark.
+    Expect(IsWindowUnicode(window) != FALSE, "the window still takes its text in Unicode");
+    hostCharacter = 0;
+    SendMessageW(window, WM_CHAR, TestCharacter, 1);
+    Expect(hostCharacter == TestCharacter, "a character outside the ANSI code page reaches the game as typed (U+%04llX)",
+        hostCharacter.load());
 
     // The DLL asks for the menu key once when a frame is presented and once
     // more when it draws its menu, and for the unload key in Present1 and in
@@ -612,6 +627,7 @@ void RunCycle(const Scenario& scenario, int cycle) {
         Expect(!Hooked(window), "the window procedure is the game's again");
         Expect(Echo(window, 40, 2), "and answers");
     }
+    Expect(IsWindowUnicode(window) != FALSE, "the window takes its text in Unicode");
     const HRESULT resized = renderer.Resize(1280, 720);
     Expect(SUCCEEDED(resized), "ResizeBuffers succeeds: no buffer is still held (0x%08lX)", static_cast<unsigned long>(resized));
     renderer.Frames(5);

@@ -607,7 +607,8 @@ the layer is installed. Each cycle checks, in this order:
 - The overlay comes up, takes the window procedure and draws: the presented
   buffer is read back and compared with the clear colour.
 - Messages still reach the game's window procedure, the keyboard included
-  while the menu is closed.
+  while the menu is closed. The window stays a Unicode one: a character that
+  no ANSI code page holds arrives as it was typed.
 - One overlay frame is drawn for each presented frame, whether it goes
   through `Present` or `Present1`. The test also reports whether `Present`
   passes through the `Present1` hook on the system it runs on.

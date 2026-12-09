@@ -13,6 +13,8 @@ namespace inputhook {
         // a message that entered WndProc just before that still has to find
         // where to go.
         bool installed = false;
+        // Whether the window takes its text in Unicode, as the game's does.
+        bool unicode = false;
     };
     // Maps each hooked window handle to its original WndProc.
     // Using a map instead of a single static variable ensures that:
@@ -23,6 +25,22 @@ namespace inputhook {
     // thread adds and removes windows, hence the lock.
     static std::map<HWND, Subclass> sWindows;
     static std::shared_mutex sWndProcMutex;
+
+    // A window takes its text in Unicode or in the ANSI code page, and the
+    // functions that subclass it decide which from then on. These follow
+    // what the window already is. Subclassed as an ANSI window, the game's
+    // Unicode one got every typed character through the code page and back,
+    // and a character the code page does not hold arrived as a question mark.
+    static WNDPROC GetProcedure(HWND window, bool unicode)
+    {
+        return (WNDPROC)(unicode ? GetWindowLongPtrW(window, GWLP_WNDPROC) : GetWindowLongPtrA(window, GWLP_WNDPROC));
+    }
+
+    static WNDPROC SetProcedure(HWND window, bool unicode, WNDPROC procedure)
+    {
+        return (WNDPROC)(unicode ? SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)procedure)
+            : SetWindowLongPtrA(window, GWLP_WNDPROC, (LONG_PTR)procedure));
+    }
 
     // ImGui is not thread safe, and two threads use it: the window's own
     // thread hands it the input it receives, while the presenting thread
@@ -52,6 +70,7 @@ namespace inputhook {
     {
         DebugLog("[inputhook] Initializing input hook for window %p\n", hWindow);
 
+        const bool unicode = IsWindowUnicode(hWindow) != FALSE;
         {
             std::unique_lock lock(sWndProcMutex);
 
@@ -65,7 +84,8 @@ namespace inputhook {
             // Known before WndProc is installed: the window's thread can be
             // in it for the very next message, and one that found no original
             // would be answered by DefWindowProc instead of the game.
-            window.original = (WNDPROC)GetWindowLongPtr(hWindow, GWLP_WNDPROC);
+            window.original = GetProcedure(hWindow, unicode);
+            window.unicode = unicode;
             window.installed = true;
         }
 
@@ -73,7 +93,7 @@ namespace inputhook {
         globals::mainWindow = hWindow;
 
         // Not under the lock, which the window's thread may be waiting for.
-        WNDPROC original = (WNDPROC)SetWindowLongPtr(hWindow, GWLP_WNDPROC, (LONG_PTR)WndProc);
+        WNDPROC original = SetProcedure(hWindow, unicode, WndProc);
 
         std::unique_lock lock(sWndProcMutex);
         Subclass& window = sWindows[hWindow];
@@ -90,6 +110,7 @@ namespace inputhook {
     bool Remove(HWND hWindow)
     {
         WNDPROC original = nullptr;
+        bool unicode = false;
         {
             std::shared_lock lock(sWndProcMutex);
             auto it = sWindows.find(hWindow);
@@ -98,19 +119,20 @@ namespace inputhook {
                 return true;
             }
             original = it->second.original;
+            unicode = it->second.unicode;
         }
 
         // Another module has subclassed the window since. Putting the
         // original back would cut that module out of the chain, and it still
         // holds this WndProc as the one to call and to restore. It stays, and
         // keeps forwarding to the original.
-        if ((WNDPROC)GetWindowLongPtr(hWindow, GWLP_WNDPROC) != WndProc) {
+        if (GetProcedure(hWindow, unicode) != WndProc) {
             DebugLog("[inputhook] Window %p has been subclassed again; leaving the hook in place.\n", hWindow);
             return false;
         }
 
         DebugLog("[inputhook] Removing input hook for window %p\n", hWindow);
-        if (SetWindowLongPtr(hWindow, GWLP_WNDPROC, (LONG_PTR)original) == 0) {
+        if (SetProcedure(hWindow, unicode, original) == nullptr) {
             DebugLog("[inputhook] Failed to restore WndProc for window %p: %d\n", hWindow, GetLastError());
         }
         else {
@@ -156,11 +178,20 @@ namespace inputhook {
 
         // Look up the original WndProc for this specific window
         WNDPROC original = nullptr;
+        bool unicode = false;
         {
             std::shared_lock lock(sWndProcMutex);
             auto it = sWindows.find(hwnd);
-            if (it != sWindows.end()) original = it->second.original;
+            if (it != sWindows.end()) {
+                original = it->second.original;
+                unicode = it->second.unicode;
+            }
         }
+        // The default handling, for a message the menu keeps or a window
+        // this procedure was never installed on.
+        const auto defaultProcedure = [&] {
+            return unicode ? DefWindowProcW(hwnd, uMsg, wParam, lParam) : DefWindowProcA(hwnd, uMsg, wParam, lParam);
+        };
 
         if (ImGuiCaptures(hwnd, uMsg, wParam, lParam) && IsInputMessage(uMsg))
         {
@@ -175,14 +206,15 @@ namespace inputhook {
                 break; // The game still has to see the release.
             case WM_INPUT:
                 // The system asks for this one even when the input is not used.
-                return DefWindowProc(hwnd, uMsg, wParam, lParam);
+                return defaultProcedure();
             default:
                 return TRUE;
             }
         }
 
         if (original)
-            return CallWindowProc(original, hwnd, uMsg, wParam, lParam);
-        return DefWindowProc(hwnd, uMsg, wParam, lParam);
+            return unicode ? CallWindowProcW(original, hwnd, uMsg, wParam, lParam)
+                : CallWindowProcA(original, hwnd, uMsg, wParam, lParam);
+        return defaultProcedure();
     }
 }
