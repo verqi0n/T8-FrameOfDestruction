@@ -10,7 +10,7 @@ namespace hooks {
     constexpr size_t kPresent1Index = 22;           // IDXGISwapChain1::Present1
     constexpr size_t kResizeBuffersIndex = 13;     // IDXGISwapChain::ResizeBuffers
     constexpr size_t kExecuteCommandListsIndex = 10; // ID3D12CommandQueue::ExecuteCommandLists
-    // Dummy objects pour extraire les v-tables
+    // Dummy objects, only there to read the v-tables from
     static ComPtr<IDXGISwapChain3>       pSwapChain = nullptr;
     static ComPtr<ID3D12Device>          pDevice = nullptr;
     static ComPtr<ID3D12CommandQueue>    pCommandQueue = nullptr;
@@ -211,6 +211,25 @@ namespace hooks {
         return true;
     }
 
+    bool WaitUntilIdle(DWORD timeoutMs)
+    {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            while (activeCalls.load() != 0) {
+                if (GetTickCount64() >= deadline) return false;
+                Sleep(1);
+            }
+            // The count does not cover a detour's first and last instructions:
+            // a call that entered just before the hooks were disabled has not
+            // counted itself yet, and one that has just left is still
+            // returning. Both need a moment, and the first shows up in it.
+            Sleep(50);
+            if (activeCalls.load() == 0) return true;
+        }
+    }
+
+    // Removes the hooks together with their trampolines, so only for hooks
+    // that no call can be inside of: the ones a failed Init leaves behind.
     void Remove()
     {
         if (pPresentTarget) {

@@ -3,7 +3,16 @@
 #include "VoiceChat/SteamPeerTrace.h"
 #include "VoiceChat/SteamProfileTrace.h"
 #include "helper.h"
+#include <atomic>
 #include <filesystem>
+
+// An unload has been requested and its thread is still at work.
+static std::atomic<bool> gUnloadRequested{ false };
+// The hooks have been taken out, by the unload thread or by a
+// DLL_PROCESS_DETACH that did not come from it. It is done once: the
+// FreeLibrary that ends an explicit unload delivers that notification too,
+// and by then the objects it would release are gone.
+static std::atomic<bool> gHooksRemoved{ false };
 
 static bool TryInitDX12()
 {
@@ -20,34 +29,54 @@ static bool TryInitDX12()
     return true;
 }
 
+// Disables every hook and releases the overlay. False when a hooked call has
+// still not returned: its return address is in this module, which then has to
+// stay loaded, trampolines included.
+static bool RemoveHooks()
+{
+    // Disabling comes first, so that no new call enters a detour while the
+    // ones already inside are waited for. Their trampolines stay valid.
+    MH_DisableHook(MH_ALL_HOOKS);
+    if (globals::activeBackend == globals::Backend::DX12)
+        return d3d12hook::release();
+    return hooks::WaitUntilIdle(2000);
+}
+
 static DWORD WINAPI UninjectThread(LPVOID)
 {
     DebugLog("[DllMain] Uninject thread starting.\n");
     if (SteamDiagnostics::IsSteamShuttingDown() || SteamDiagnostics::PeerTrace::IsPinned() || SteamDiagnostics::ProfileTrace::IsPinned()) {
         DebugLog("[DllMain] Steam shutdown or pinned trace is active; exit the game to unload.\n");
+        gUnloadRequested = false;
         return 0;
     }
     SteamDiagnostics::Stop();
     if (SteamDiagnostics::IsSteamShuttingDown() || SteamDiagnostics::PeerTrace::IsPinned() || SteamDiagnostics::ProfileTrace::IsPinned()) {
         DebugLog("[DllMain] Steam shutdown or pinned trace is active; exit the game to unload.\n");
+        gUnloadRequested = false;
         return 0;
     }
-    if (globals::activeBackend == globals::Backend::DX12)
-        d3d12hook::release();
+    if (gHooksRemoved.exchange(true)) return 0;
+    if (!RemoveHooks()) {
+        DebugLog("[DllMain] A hooked call has not returned; the module stays loaded with its hooks disabled.\n");
+        return 0;
+    }
     mousehooks::Remove();
-    MH_DisableHook(MH_ALL_HOOKS);
-    MH_RemoveHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     DebugLog("[DllMain] Unloading module and exiting thread.\n");
     FreeLibraryAndExitThread(globals::mainModule, 0);
-    return 0;
 }
 
 void Uninject()
 {
+    // One unload thread at a time: a second one would still be running in a
+    // module that the first is about to free.
+    if (gUnloadRequested.exchange(true)) return;
     HANDLE hThread = CreateThread(nullptr, 0, UninjectThread, nullptr, 0, nullptr);
     if (hThread)
         CloseHandle(hThread);
+    else
+        gUnloadRequested = false;
 }
 
 static DWORD WINAPI onAttach(LPVOID)
@@ -89,12 +118,12 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved
         // CRT locks may no longer be usable; let the OS reclaim these resources.
         // Explicit F11 unload performs its cleanup on UninjectThread instead.
         if (lpReserved) return TRUE;
+        if (gHooksRemoved.exchange(true)) break;
         DebugLog("[DllMain] DLL_PROCESS_DETACH. Releasing hooks and uninitializing MinHook.\n");
-        if (globals::activeBackend == globals::Backend::DX12)
-            d3d12hook::release();
+        // The module is going away whatever a hooked call is doing; this is
+        // only reached when something other than the unload thread frees it.
+        RemoveHooks();
         mousehooks::Remove();
-        MH_DisableHook(MH_ALL_HOOKS);
-        MH_RemoveHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         break;
     }

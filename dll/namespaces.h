@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <mutex>
 #include <string>
 #include "TekkenBot/GameSnapshot.h"
 #include "TekkenBot/ThrowTimeline.h"
@@ -25,11 +27,35 @@ namespace globals {
 
 namespace hooks {
         bool Init();
+
+        // Calls that are inside one of this module's detours or its window
+        // procedure, the function they forward to included. Such a call
+        // returns into this module, which must not be unloaded under it.
+        inline std::atomic<long> activeCalls{ 0 };
+        struct ActiveCall {
+                ActiveCall() { ++activeCalls; }
+                ~ActiveCall() { --activeCalls; }
+                ActiveCall(const ActiveCall&) = delete;
+                ActiveCall& operator=(const ActiveCall&) = delete;
+        };
+        // Waits for those calls to return, once the hooks are disabled and no
+        // new one can start. False if one is still inside after the timeout.
+        bool WaitUntilIdle(DWORD timeoutMs);
 }
 
 namespace inputhook {
         extern void Init(HWND hWindow);
-        extern void Remove(HWND hWindow);
+        // False when the window procedure had to stay: another module has
+        // subclassed the window since and still refers to it.
+        extern bool Remove(HWND hWindow);
+        // Whether window messages may be handed to ImGui. Turning it off
+        // returns once no message is inside ImGui, so that the context can
+        // be destroyed.
+        extern void AllowImGui(bool allowed);
+        // Keeps the window's thread out of ImGui for as long as the result
+        // is held. It does not own the lock if that took longer than the
+        // timeout, which a caller has to check for.
+        [[nodiscard]] extern std::unique_lock<std::recursive_timed_mutex> LockImGui(DWORD timeoutMs);
         static LRESULT APIENTRY WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 }
 
@@ -74,7 +100,10 @@ namespace d3d12hook {
                 UINT                          NumCommandLists,
                 ID3D12CommandList* const* ppCommandLists);
 
-        extern void release();
+        // Releases the overlay for unloading, after the hooks have been
+        // disabled. False when a hooked call has not returned in time: the
+        // module then has to stay loaded.
+        extern bool release();
         bool IsInitialized();
 }
 

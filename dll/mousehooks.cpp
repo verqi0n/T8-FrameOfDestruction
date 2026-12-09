@@ -3,12 +3,14 @@
 using SetCursorPos_t = BOOL (WINAPI*)(int,int);
 static SetCursorPos_t oSetCursorPos = nullptr;
 BOOL WINAPI hookSetCursorPos(int x,int y) {
+    hooks::ActiveCall call;
     return menu::isOpen ? TRUE : oSetCursorPos(x,y);
 }
 
 using ClipCursor_t = BOOL (WINAPI*)(const RECT*);
 static ClipCursor_t oClipCursor = nullptr;
 BOOL WINAPI hookClipCursor(const RECT* rect) {
+    hooks::ActiveCall call;
     return menu::isOpen ? TRUE : oClipCursor(rect);
 }
 

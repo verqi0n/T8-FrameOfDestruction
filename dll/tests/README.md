@@ -567,3 +567,58 @@ heights. From `dll/` in an x64 developer cmd prompt:
 cl /nologo /std:c++20 /EHsc /MD /Gy /I. tests\settings.cpp menu.cpp ini.cpp imgui\imgui.cpp imgui\imgui_draw.cpp imgui\imgui_tables.cpp imgui\imgui_widgets.cpp /Fo%LOCALAPPDATA%\Temp\opencode\ /Fe%LOCALAPPDATA%\Temp\opencode\t8_settings.exe /link /OPT:REF
 %LOCALAPPDATA%\Temp\opencode\t8_settings.exe
 ```
+
+## Hooks, overlay lifetime and unloading
+
+`tests/hook_host.cpp` loads the built DLL into a process that stands in for
+the game: a window whose thread pumps messages, and a D3D12 swap chain that a
+second thread presents to, the way the game's render thread does. Nothing is
+injected and no game is needed. The device is WARP, the window is never shown,
+and the DLL's `GetAsyncKeyState`, `GetForegroundWindow` and `SHGetFolderPathA`
+imports are replaced, so the test neither reads the keyboard nor takes the
+focus, keeps its settings in its own directory under `%TEMP%`, and can run
+beside the game. From `dll/`, after building the DLL:
+
+```bat
+cl /nologo /std:c++20 /EHsc /MD tests\hook_host.cpp /Fo%TEMP%\ /Fe%TEMP%\t8_hook_host.exe
+%TEMP%\t8_hook_host.exe x64\Release\dll.dll ..\config\memory_address.ini
+```
+
+After the two paths it takes a mode (`busy`, the default, `quiet` or
+`subclass`), a number of load/unload cycles (2 by default) and
+`--debug-layer`, which adds the D3D12 debug layer's errors to the checks when
+the layer is installed. Each cycle checks, in this order:
+
+- The first bytes of `Present`, `Present1`, `ResizeBuffers` and
+  `ExecuteCommandLists` change when the DLL is loaded.
+- The overlay comes up, takes the window procedure and draws: the presented
+  buffer is read back and compared with the clear colour.
+- Messages still reach the game's window procedure, the keyboard included
+  while the menu is closed.
+- One overlay frame is drawn for each presented frame, whether it goes
+  through `Present` or `Present1`. The test also reports whether `Present`
+  passes through the `Present1` hook on the system it runs on.
+- `F1` opens the menu. A key press then stays in the menu; the key release
+  and a message that is not input reach the game.
+- `ResizeBuffers` succeeds three times with the overlay up, which it only
+  does when no back buffer is still referenced, and the overlay is drawn
+  again afterwards. Unless the mode is `quiet`, the window's thread keeps
+  sending input and other messages meanwhile, and none may be lost.
+- `F11` through `Present1` unloads the DLL: in the middle of presents and
+  messages (`busy`), or with both stopped (`quiet`). Afterwards every hooked
+  function has its original bytes, the window procedure is the game's own
+  again, `ResizeBuffers` still succeeds, nothing is drawn, and the device and
+  the command queue have the reference counts they had before the DLL was
+  loaded.
+- `subclass` installs another window procedure on top of the DLL's before the
+  unload, as a second mod would. The DLL then has to leave its own procedure
+  in the chain and stay loaded, with its hooks disabled.
+
+Exit code 0 and `hook host OK` when every check passed, 1 with the failed
+checks listed. An unhandled exception ends the run with code 3 and says
+whether the faulting address lies inside the DLL, loaded or already unloaded;
+a step that makes no progress for two minutes ends it with code 4.
+
+What it cannot show: the game's own renderer and window, exclusive
+fullscreen, HDR formats, other overlays hooking the same functions, and what
+the menu looks like. Those still need the game.
