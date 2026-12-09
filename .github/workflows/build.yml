@@ -1,0 +1,79 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Jobs get no token permissions beyond what they ask for themselves.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build T8FrameOfDestruction.asi
+    # Windows Server 2025 with Visual Studio 2026.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Signing and storing the build provenance attestation.
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The library in dll/minhook/lib holds v143 link-time code generation objects, which no
+      # newer toolset can link. The build below replaces it with one made from this source.
+      - name: Check out MinHook
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TsudaKageyu/minhook
+          ref: c3fcafdc10146beb5919319d0683e44e3c30d537 # v1.3.4
+          path: minhook
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          # A compiler or linker that fails ends the step.
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+
+          # Without /GL, so the library does not depend on the compiler's version; /MD as the plugin.
+          cl /nologo /c /O2 /MD /Zl /Fominhook\ minhook\src\buffer.c minhook\src\hook.c minhook\src\trampoline.c minhook\src\hde\hde64.c
+          lib /nologo /OUT:dll\minhook\lib\libMinHook.x64.lib minhook\*.obj
+
+          # The project asks for v143; v145 is the toolset of Visual Studio 2026.
+          msbuild dll\dll.vcxproj /m /nologo /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145
+
+      # Laid out as in the game's plugins folder. launch_options.ini is left out: the plugin
+      # writes it, and an installed copy holds the user's choices.
+      - name: Collect the plugin and its configuration
+        run: |
+          New-Item -ItemType Directory dist\T8FrameOfDestruction\config | Out-Null
+          Copy-Item dll\x64\Release\dll.dll dist\T8FrameOfDestruction.asi
+          Copy-Item config\memory_address.ini dist\T8FrameOfDestruction\config\
+
+      # Only the plugin is attested. Pull requests cannot sign: runs from forks get no OIDC token.
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/T8FrameOfDestruction.asi
+
+      - name: Upload the plugin
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: T8FrameOfDestruction
+          path: dist/
+          if-no-files-found: error

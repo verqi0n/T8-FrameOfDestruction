@@ -8,6 +8,7 @@
   msbuild injector\injector.vcxproj /p:Configuration=Release /p:Platform=x64 /m
   ```
 - Direct DLL project builds produce `dll/x64/Release/dll.dll`. The project currently targets `.dll`, even if older `.asi` artifacts exist locally. Config deployment is manual; there is no post-build copy step.
+- `.github/workflows/build.yml` builds every push to `main` with Visual Studio 2026 (`/p:PlatformToolset=v145`). In the runner's checkout only, it replaces the bundled MinHook library with one compiled from the MinHook source pinned there. It attests `T8FrameOfDestruction.asi` alone and uploads it, with `memory_address.ini`, laid out as in the game's `plugins` folder. Actions are pinned by commit hash; keep the version comment beside each in step with it.
 - Sources are explicitly listed in `.vcxproj`; register new compilation units there. `dll/stdafx.h` links bundled MinHook and DXGI/D3D12 libraries via pragmas.
 
 ## Runtime and code boundaries
