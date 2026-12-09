@@ -24,10 +24,10 @@ namespace console {
     std::shared_ptr<PlayerSnapshot> p1 = nullptr;
     std::shared_ptr<PlayerSnapshot> p2 = nullptr;
 
-    // ������� � �� �����������
+    // Commands and their handlers
     std::unordered_map<std::string, std::function<void(const std::vector<std::string>&)>> commands;
 
-    // ���������� callback
+    // Input text callback
     static int TextEditCallback(ImGuiInputTextCallbackData* data) {
         if (!data) return 0;
 
@@ -59,7 +59,7 @@ namespace console {
 
         case ImGuiInputTextFlags_CallbackCompletion:
         {
-            // ������� ������ �������� �����
+            // Find the start of the current word
             const char* wordEnd = data->Buf + data->CursorPos;
             const char* wordStart = wordEnd;
             while (wordStart > data->Buf) {
@@ -71,7 +71,7 @@ namespace console {
 
             std::string currentWord(wordStart, wordEnd);
 
-            // ���� ����������
+            // Look for matches
             std::vector<std::string> matches;
             for (const auto& cmd : commands) {
                 if (cmd.first.find(currentWord) == 0)
@@ -79,7 +79,7 @@ namespace console {
             }
 
             if (matches.size() == 1) {
-                // �������� �����
+                // Replace the word
                 int startPos = (int)(wordStart - data->Buf);
                 int endPos = (int)(wordEnd - wordStart);
                 data->DeleteChars(startPos, endPos);
@@ -87,7 +87,7 @@ namespace console {
                 data->InsertChars(startPos + matches[0].size(), " ");
             }
             else if (matches.size() > 1) {
-                // ���������� ��������
+                // Show the candidates
                 AddLog("possible completions:");
                 for (const auto& match : matches)
                     AddLog("- " + match);
@@ -140,14 +140,14 @@ namespace console {
 
         if (tokens.empty()) return;
 
-        // ��������� � �������
+        // Add to the history
         history.push_back(commandLine);
         if (history.size() > 50) {
             history.erase(history.begin());
         }
         historyPos = -1;
 
-        // ���� �������
+        // Look up the command
         std::string cmd = tokens[0];
         auto it = commands.find(cmd);
         if (it != commands.end()) {
@@ -183,7 +183,7 @@ namespace console {
     }
 
     void DrawConsoleContent() {
-        // ������������ �������
+        // Register the commands
         commands["clear"] = [](const std::vector<std::string>&) { ClearLog(); };
         commands["voice_preview"] = [](const std::vector<std::string>&) {
             VoiceChat::avatarPreviewUntil = GetTickCount64() + 10000;
@@ -320,7 +320,7 @@ namespace console {
             [](ImGuiInputTextCallbackData* data) -> int { return TextEditCallback(data); })) {
             if (inputBuf[0]) {
                 ExecCommand(inputBuf);
-                memset(inputBuf, 0, sizeof(inputBuf)); // ���������� �������
+                memset(inputBuf, 0, sizeof(inputBuf)); // Clear the input buffer
             }
             reclaimFocus = true;
         }

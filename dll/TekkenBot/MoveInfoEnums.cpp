@@ -1,7 +1,7 @@
 #include "MoveInfoEnums.h"
 
 namespace MoveInfoEnums {
-    // ������� ���������� ������� SafeEnum
+    // Base implementation of the SafeEnum template
     template<typename T>
     std::unordered_map<long long, T>& SafeEnum<T>::value_map() {
         static std::unordered_map<long long, T> map;

@@ -578,7 +578,7 @@ private:
         }
 
         do {
-            // ���������� ��� �������� (ANSI ������)
+            // Compare the process name (ANSI version)
             if (_stricmp(pe32.szExeFile, process_name.c_str()) == 0) {
                 DWORD pid = pe32.th32ProcessID;
                 CloseHandle(hSnapshot);
@@ -606,7 +606,7 @@ private:
             return 0;
         }
 
-        // ������������ ��� ������ � ������ ������� ��� ���������
+        // Lower-case the module name for the comparison
         std::string target_name = module_name;
         std::transform(target_name.begin(), target_name.end(), target_name.begin(),
             [](unsigned char c) { return std::tolower(c); });
@@ -628,10 +628,10 @@ private:
         return 0;
     };
     HANDLE get_process_handle(DWORD pid) {
-        // ��������� ������� � ������������ ������� �������
+        // Open the process with the access rights that are needed
         HANDLE hProcess = OpenProcess(
             PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION,
-            FALSE,  // �� ��������� ����������
+            FALSE,  // The handle is not inherited
             pid
         );
 
@@ -640,7 +640,7 @@ private:
             std::cerr << "Failed to open process (PID: " << pid
                 << "). Error code: " << error << std::endl;
 
-            // ��������� � ������������ �������, ���� ������ ������ �� ������
+            // Try with limited rights if full access failed
             hProcess = OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION,
                 FALSE,

@@ -153,8 +153,8 @@ namespace overlay {
         float acceleration;
         float fontSize;
         ImColor color;
-        float outlineThickness; // ��������� ������� �������
-        ImColor outlineColor;   // � ���� �������
+        float outlineThickness; // Outline thickness
+        ImColor outlineColor;   // and its colour
         int ringType = -1;
         bool worldLocked = false;
         std::optional<WorldPoint> worldOrigin;
@@ -274,13 +274,13 @@ namespace overlay {
             text,
             startPosition,
             spatial,
-            1.0f, // ��������� ������������
-            menu::frameAdvantageHints.flySpeed, // �������� ��������
-            1.05f, // ���������
+            1.0f, // initial opacity
+            menu::frameAdvantageHints.flySpeed, // upward speed
+            1.05f, // acceleration
             menu::frameAdvantageHints.fontSize,
             color,
-            menu::frameAdvantageHints.fontShadow ? 1.5f : 0.0f, // ������� �������
-            ImColor(0, 0, 0, 255) // ���� �������
+            menu::frameAdvantageHints.fontShadow ? 1.5f : 0.0f, // outline thickness
+            ImColor(0, 0, 0, 255) // outline colour
             });
         flyingTexts.back().worldLocked = locked;
         flyingTexts.back().outlineThickness = menu::frameAdvantageHints.fontShadow
@@ -335,12 +335,12 @@ namespace overlay {
             );
 
             ImColor outlineColor = text.outlineColor;
-            outlineColor.Value.w = text.alpha; // ��������� ������������
+            outlineColor.Value.w = text.alpha; // follows the opacity of the text
 
             drawList->AddText(font, outlineFontSize, outlinePos, outlineColor, text.text.c_str());
         }
 
-        // �������� �����
+        // The text itself
         drawList->AddText(font, text.fontSize, position, text.color, text.text.c_str());
     }
 
@@ -350,11 +350,11 @@ namespace overlay {
         // by the real frame time so labels last as long at any frame rate.
         const float step = std::clamp(io.DeltaTime * 60.0f, 0.0f, 4.0f);
 
-        // ��������� � ������ ��� �������� ������
+        // Update and draw every flying text
         for (auto it = flyingTexts.begin(); it != flyingTexts.end(); ) {
             auto& text = *it;
 
-            // ��������� ��������� � ������������
+            // Update the position and the opacity
             bool visible = true;
             text.speed *= std::pow(text.acceleration, step);
             if (text.worldLocked && text.worldOrigin) {
@@ -391,10 +391,10 @@ namespace overlay {
                     0, ring.thickness);
             }
 
-            // ������ ����� � ��������
+            // Draw the text with its outline
             if (visible && text.alpha > 0.0f) DrawTextWithOutline(drawList, font, text);
 
-            // ������� ����� ���� �� ���� ��������� ����������
+            // Remove the text once it has faded out completely
             if (text.alpha <= 0.0f) {
                 it = flyingTexts.erase(it);
             }
@@ -414,7 +414,7 @@ namespace overlay {
         screenSize = io.DisplaySize;
         fontSize = menu::frameAdvantageHints.fontSize;
 
-        // ��������� ���� �������
+        // Overlay window settings
         ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
         ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
         ImGui::Begin("Overlay", nullptr,
@@ -426,7 +426,7 @@ namespace overlay {
             ImGuiWindowFlags_NoInputs |
             ImGuiWindowFlags_NoBackground);
 
-        // ��������� � ������ ��� ������
+        // Update and draw all the texts
         UpdateAndDraw(io, font);
         DrawThrowTimelines(io, font);
 

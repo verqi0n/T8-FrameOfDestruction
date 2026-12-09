@@ -5,7 +5,7 @@
 
 namespace MoveInfoEnums {
 
-    // ������� ��������� ����� ��� ���������� ������������
+    // Base class template for safe enumerations
     template<typename T>
     class SafeEnum {
     protected:
